@@ -2,18 +2,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { pool } = require('../db/pool');
 
-const demoEmails = [
-  'admin@factoryone.com',
-  'employee@factoryone.com',
-  'employee2@factoryone.com',
-  'employee3@factoryone.com',
-  'employee4@factoryone.com',
-  'hr_officer@factoryone.com',
-  'manager@factoryone.com',
-  'sales_officer@factoryone.com',
-  'transporter@factoryone.com',
-  'warehouse_officer@factoryone.com',
-];
+const demoRoles = ['sales_officer', 'warehouse_officer', 'manager', 'admin'];
 
 function createError(message, status) {
   const error = new Error(message);
@@ -120,9 +109,9 @@ async function getDemoAccounts() {
   const result = await pool.query(
     `SELECT full_name, email, role
      FROM users
-     WHERE email = ANY($1::text[]) AND is_active = TRUE
+     WHERE role = ANY($1::user_role[]) AND is_active = TRUE
      ORDER BY email`,
-    [demoEmails],
+    [demoRoles],
   );
 
   return result.rows.map((user) => ({

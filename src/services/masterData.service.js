@@ -17,12 +17,23 @@ async function listCustomers({ page, limit, search }) {
 
 async function getCustomer(id) {
   const result = await pool.query(
-    `SELECT c.*,
-       COALESCE((SELECT SUM(o.total_amount) FROM sales_orders o WHERE o.customer_id = c.id AND o.status <> 'cancelled'), 0)::numeric(14,2)::text AS total_ordered,
-       COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id = c.id), 0)::numeric(14,2)::text AS total_paid,
-       COALESCE((SELECT SUM(o.total_amount) - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id), 0)
-                 FROM sales_orders o WHERE o.customer_id = c.id AND o.status = 'confirmed'), 0)::numeric(14,2)::text AS outstanding
-     FROM customers c WHERE c.id = $1`, [id],
+    `WITH order_balances AS (
+       SELECT o.id, o.customer_id, o.status, o.total_amount, COALESCE(SUM(p.amount), 0) AS paid
+       FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id
+       GROUP BY o.id, o.customer_id, o.status, o.total_amount
+     ), customer_totals AS (
+       SELECT customer_id,
+         SUM(CASE WHEN status <> 'cancelled' THEN total_amount ELSE 0 END) AS total_ordered,
+         SUM(paid) AS total_paid,
+         SUM(CASE WHEN status = 'confirmed' THEN total_amount - paid ELSE 0 END) AS outstanding
+       FROM order_balances GROUP BY customer_id
+     )
+     SELECT c.*,
+       COALESCE(ct.total_ordered, 0)::numeric(14,2)::text AS total_ordered,
+       COALESCE(ct.total_paid, 0)::numeric(14,2)::text AS total_paid,
+       COALESCE(ct.outstanding, 0)::numeric(14,2)::text AS outstanding
+     FROM customers c LEFT JOIN customer_totals ct ON ct.customer_id = c.id
+     WHERE c.id = $1`, [id],
   );
   if (!result.rowCount) throw httpError('Customer not found', 404);
   return result.rows[0];

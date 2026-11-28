@@ -16,7 +16,14 @@ const customerSchema = z.object({ name: z.string().trim().min(1).max(150), phone
 const customerUpdateSchema = customerSchema.partial().extend({ is_active: z.boolean().optional() })
   .refine((value) => Object.keys(value).length > 0, 'At least one field is required');
 const productCreateSchema = z.object({ sku: z.string().trim().min(1).max(50), name: z.string().trim().min(1).max(150), unit: z.string().trim().min(1).max(20).default('tonne'), unit_price: decimal, reorder_level: stockDecimal.default('0') });
-const productUpdateSchema = productCreateSchema.partial().extend({ is_active: z.boolean().optional() })
+const productUpdateSchema = z.object({
+  sku: z.string().trim().min(1).max(50).optional(),
+  name: z.string().trim().min(1).max(150).optional(),
+  unit: z.string().trim().min(1).max(20).optional(),
+  unit_price: decimal.optional(),
+  reorder_level: stockDecimal.optional(),
+  is_active: z.boolean().optional(),
+})
   .refine((value) => Object.keys(value).length > 0, 'At least one field is required');
 const warehouseSchema = z.object({ name: z.string().trim().min(1).max(120), location: z.string().trim().max(200).optional() });
 function validateId(req, res, next) {

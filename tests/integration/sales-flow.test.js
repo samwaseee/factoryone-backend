@@ -48,6 +48,7 @@ function closeServer(server) {
 test('sales flow integration', { skip: skipReason }, async (t) => {
   // Set the test-only URL before loading the app or pool modules.
   process.env.DATABASE_URL = testDatabaseUrl;
+  process.env.ENABLE_DEMO_ACCOUNTS = 'true';
   runSeed();
 
   const app = require('../../src/app');
@@ -122,6 +123,17 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     manager: await login('manager@factoryone.com', 'manager'),
     employee: await login('employee@factoryone.com', 'employee'),
   };
+
+  await t.test('documentation endpoint and focused demo accounts are available', async () => {
+    const openapiResponse = await fetch(`${new URL(baseUrl).origin}/api-docs.json`);
+    const openapi = await openapiResponse.json();
+    assert.equal(openapiResponse.status, 200);
+    assert.equal(openapi.openapi, '3.0.0');
+    assert.ok(openapi.paths['/api/v1/sales-orders']);
+    const accounts = await request('/auth/demo-accounts');
+    assert.equal(accounts.status, 200);
+    assert.deepEqual(accounts.data.map((account) => account.role).sort(), ['admin', 'manager', 'sales_officer', 'warehouse_officer']);
+  });
 
   const productsResult = await request('/products?limit=100', { token: tokens.sales });
   assert.equal(productsResult.status, 200);
