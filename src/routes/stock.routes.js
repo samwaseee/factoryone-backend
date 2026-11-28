@@ -1,0 +1,66 @@
+const express = require('express');
+const { z } = require('zod');
+const authenticate = require('../middleware/authenticate');
+const authorize = require('../middleware/authorize');
+const asyncHandler = require('../utils/asyncHandler');
+const validate = require('../utils/validate');
+const { parsePagination } = require('../utils/pagination');
+const controller = require('../controllers/stock.controller');
+
+const router = express.Router();
+const idParam = z.coerce.number().int().positive().optional();
+const stockQuery = z.object({ page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20), warehouse_id: idParam, product_id: idParam });
+const quantity = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/).refine((v) => !/^0+(\.0+)?$/.test(v), 'quantity must be greater than zero');
+const stockInSchema = z.object({ warehouse_id: z.coerce.number().int().positive(), product_id: z.coerce.number().int().positive(), quantity, note: z.string().trim().max(2000).optional() });
+function validateStockQuery(req, res, next) {
+  const parsed = stockQuery.safeParse(req.query);
+  if (!parsed.success) return next(Object.assign(new Error('Invalid stock filters'), { status: 400 }));
+  req.stockFilters = { ...parsePagination(parsed.data), warehouseId: parsed.data.warehouse_id ?? null, productId: parsed.data.product_id ?? null };
+  return next();
+}
+
+/** @swagger
+ * /api/v1/stock:
+ *   get:
+ *     summary: List warehouse stock balances and low stock flags
+ *     tags: [Stock]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters: [{ in: query, name: warehouse_id, schema: { type: integer } }, { in: query, name: product_id, schema: { type: integer } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]
+ *     responses:
+ *       200: { description: Stock balances retrieved }
+ *       403: { description: Forbidden }
+ */
+router.get('/', authenticate, authorize('warehouse_officer', 'manager', 'admin'), validateStockQuery, asyncHandler(controller.list));
+
+/** @swagger
+ * /api/v1/stock/movements:
+ *   get:
+ *     summary: List stock ledger movements, newest first
+ *     tags: [Stock]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters: [{ in: query, name: warehouse_id, schema: { type: integer } }, { in: query, name: product_id, schema: { type: integer } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]
+ *     responses:
+ *       200: { description: Stock movements retrieved }
+ *       403: { description: Forbidden }
+ */
+router.get('/movements', authenticate, authorize('warehouse_officer', 'manager', 'admin'), validateStockQuery, asyncHandler(controller.movements));
+
+/** @swagger
+ * /api/v1/stock/in:
+ *   post:
+ *     summary: Receive stock into a warehouse
+ *     tags: [Stock]
+ *     security: [{ bearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { type: object, required: [warehouse_id, product_id, quantity], properties: { warehouse_id: { type: integer }, product_id: { type: integer }, quantity: { type: string }, note: { type: string } } }
+ *     responses:
+ *       201: { description: Stock received }
+ *       400: { description: Invalid stock receipt }
+ *       403: { description: Forbidden }
+ */
+router.post('/in', authenticate, authorize('warehouse_officer', 'admin'), validate(stockInSchema), asyncHandler(controller.stockIn));
+
+module.exports = router;

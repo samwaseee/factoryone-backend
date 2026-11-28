@@ -10,7 +10,7 @@ function errorHandler(error, req, res, next) {
 
   res.status(status).json({
     success: false,
-    data: null,
+    data: error.details ?? null,
     message: status === 503
       ? 'Service unavailable'
       : status >= 500

@@ -1,3 +1,6 @@
+const { types } = require('pg');
+types.setTypeParser(1082, (value) => value);
+
 const { Pool } = require('pg');
 
 const pool = new Pool({

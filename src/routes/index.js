@@ -4,6 +4,10 @@ const healthRoutes = require('./health.routes');
 const leaveRoutes = require('./leave.routes');
 const approvalRoutes = require('./approval.routes');
 const notificationRoutes = require('./notification.routes');
+const masterDataRoutes = require('./masterData.routes');
+const stockRoutes = require('./stock.routes');
+const salesOrderRoutes = require('./salesOrder.routes');
+const paymentRoutes = require('./payment.routes');
 
 const router = express.Router();
 
@@ -12,5 +16,9 @@ router.use('/health', healthRoutes);
 router.use('/leave', leaveRoutes);
 router.use('/approvals', approvalRoutes);
 router.use('/notifications', notificationRoutes);
+router.use('/', masterDataRoutes);
+router.use('/stock', stockRoutes);
+router.use('/sales-orders', salesOrderRoutes);
+router.use('/', paymentRoutes);
 
 module.exports = router;

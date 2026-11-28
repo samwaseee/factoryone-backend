@@ -23,15 +23,28 @@ async function seed() {
     await client.query('BEGIN');
     await client.query(`
       TRUNCATE TABLE
+        payments,
+        sales_order_items,
+        sales_orders,
+        stock_movements,
+        warehouse_stock,
+        customers,
+        products,
+        warehouses,
         audit_logs,
         approval_steps,
         attendance,
         approval_requests,
+        approval_history,
+        notifications,
+        user_shifts,
+        leave_requests,
         users,
         shifts,
         departments
       RESTART IDENTITY
     `);
+    await client.query('ALTER SEQUENCE sales_order_no_seq RESTART WITH 1');
 
     await client.query(
       'INSERT INTO departments (name) VALUES ($1), ($2)',
@@ -65,11 +78,64 @@ async function seed() {
       );
     }
 
+    const salesOfficer = await client.query('SELECT id FROM users WHERE email = $1', ['sales_officer@factoryone.com']);
+    const warehouseOfficer = await client.query('SELECT id FROM users WHERE email = $1', ['warehouse_officer@factoryone.com']);
+    const salesOfficerId = salesOfficer.rows[0].id;
+    const warehouseOfficerId = warehouseOfficer.rows[0].id;
+
+    await client.query(
+      `INSERT INTO warehouses (name, location) VALUES
+       ('Chattogram Main Warehouse', 'Chattogram'),
+       ('Dhaka Depot', 'Dhaka')`,
+    );
+    await client.query(
+      `INSERT INTO products (sku, name, unit, unit_price, reorder_level) VALUES
+       ('TMT-10', 'TMT Bar 10mm', 'tonne', 92000, 20),
+       ('TMT-12', 'TMT Bar 12mm', 'tonne', 95000, 20),
+       ('TMT-16', 'TMT Bar 16mm', 'tonne', 94000, 20),
+       ('MS-ROD', 'MS Rod', 'tonne', 88000, 20),
+       ('BW-01', 'Binding Wire', 'tonne', 105000, 20)`,
+    );
+
+    const warehouses = await client.query('SELECT id, name FROM warehouses');
+    const products = await client.query('SELECT id, sku FROM products');
+    const stockByWarehouse = {
+      'Chattogram Main Warehouse': { 'TMT-10': 180, 'TMT-12': 240, 'TMT-16': 125, 'MS-ROD': 90, 'BW-01': 65 },
+      'Dhaka Depot': { 'TMT-10': 12, 'TMT-12': 85, 'TMT-16': 110, 'MS-ROD': 75, 'BW-01': 48 },
+    };
+    for (const warehouse of warehouses.rows) {
+      for (const product of products.rows) {
+        const quantity = stockByWarehouse[warehouse.name][product.sku];
+        await client.query(
+          'INSERT INTO warehouse_stock (warehouse_id, product_id, quantity) VALUES ($1, $2, $3)',
+          [warehouse.id, product.id, quantity],
+        );
+        await client.query(
+          `INSERT INTO stock_movements
+             (warehouse_id, product_id, movement_type, quantity_change, balance_after, note, created_by)
+           VALUES ($1, $2, 'stock_in', $3, $3, 'Opening stock', $4)`,
+          [warehouse.id, product.id, quantity, warehouseOfficerId],
+        );
+      }
+    }
+
+    await client.query(
+      `INSERT INTO customers (name, phone, address, credit_limit, created_by) VALUES
+       ('Meghna Builders Ltd.', '+8801712345601', 'Agrabad, Chattogram', 3500000, $1),
+       ('Eastern Steel Traders', '+8801812345602', 'Khatunganj, Chattogram', 2500000, $1),
+       ('Bashundhara Construction Supply', '+8801912345603', 'Tejgaon Industrial Area, Dhaka', 5000000, $1),
+       ('Padma Engineering & Materials', '+8801612345604', 'Motijheel, Dhaka', 1800000, $1),
+       ('Rupsha Infrastructure', '+8801512345605', 'Sonadanga, Khulna', 1200000, $1),
+       ('Karim & Sons Hardware', '+8801412345606', 'Zindabazar, Sylhet', 650000, $1)`,
+      [salesOfficerId],
+    );
+
     await client.query('COMMIT');
     console.log('Seeded demo credentials (password: Demo@123):');
     for (const user of demoUsers) {
       console.log(`${user.role}: ${user.email} / ${demoPassword}`);
     }
+    console.log('Seeded inventory demo data: 2 warehouses, 5 products, 10 opening stock balances, and 6 customers.');
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
