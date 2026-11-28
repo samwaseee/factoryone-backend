@@ -110,10 +110,10 @@ router.patch('/customers/:id', authenticate, authorize('sales_officer', 'manager
 /** @swagger
  * /api/v1/products:
  *   get:
- *     summary: List products with optional name search
+ *     summary: List products with optional name or SKU search
  *     tags: [Products]
  *     security: [{ bearerAuth: [] }]
- *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: search, schema: { type: string } }]
+ *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: search, description: Case-insensitive match against product name or SKU, schema: { type: string } }]
  *     responses:
  *       200: { description: Products retrieved }
  *       403: { description: Forbidden }
@@ -135,6 +135,7 @@ router.get('/products', authenticate, authorize('sales_officer', 'warehouse_offi
  *       201: { description: Product created }
  *       400: { description: Invalid product }
  *       403: { description: Forbidden }
+ *       409: { description: Duplicate SKU }
  */
 router.post('/products', authenticate, authorize('admin', 'warehouse_officer'), validate(productCreateSchema), asyncHandler(controller.createProduct));
 
@@ -155,6 +156,7 @@ router.post('/products', authenticate, authorize('admin', 'warehouse_officer'), 
  *       400: { description: Invalid product }
  *       403: { description: Forbidden }
  *       404: { description: Product not found }
+ *       409: { description: Duplicate SKU }
  */
 router.patch('/products/:id', authenticate, authorize('admin', 'warehouse_officer'), validateId, validate(productUpdateSchema), asyncHandler(controller.updateProduct));
 

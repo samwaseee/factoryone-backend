@@ -149,6 +149,61 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   const dhaka = warehouseByName['Dhaka Depot'];
   assert.ok(product10 && product12 && product16 && chattogram && dhaka, 'seeded products and warehouses exist');
 
+  await t.test('product search, SKU conflicts, and product write permissions', async () => {
+    const warehouseProduct = await request('/products', {
+      token: tokens.warehouse, method: 'POST', body: {
+        sku: 'INTEGRATION-MASTER-SKU', name: 'Integration Master Product', unit_price: '123.00',
+      },
+    });
+    assert.equal(warehouseProduct.status, 201, JSON.stringify(warehouseProduct.payload));
+
+    const duplicateCreate = await request('/products', {
+      token: tokens.warehouse, method: 'POST', body: {
+        sku: product10.sku, name: 'Integration Duplicate SKU', unit_price: '123.00',
+      },
+    });
+    assert.equal(duplicateCreate.status, 409);
+    assert.equal(duplicateCreate.payload.message, 'A product with this SKU already exists');
+
+    const duplicatePatch = await request(`/products/${warehouseProduct.data.id}`, {
+      token: tokens.warehouse, method: 'PATCH', body: { sku: product10.sku },
+    });
+    assert.equal(duplicatePatch.status, 409);
+    assert.equal(duplicatePatch.payload.message, 'A product with this SKU already exists');
+
+    const bySku = await request('/products?search=tMt-10', { token: tokens.sales });
+    assert.equal(bySku.status, 200);
+    assert.ok(bySku.data.items.some((product) => product.id === product10.id), 'SKU search is case-insensitive');
+
+    const managerCreate = await request('/products', {
+      token: tokens.manager, method: 'POST', body: {
+        sku: 'INTEGRATION-MANAGER-SKU', name: 'Integration Manager Product', unit_price: '1.00',
+      },
+    });
+    assert.equal(managerCreate.status, 403);
+
+    const deactivate = await request(`/products/${warehouseProduct.data.id}`, {
+      token: tokens.warehouse, method: 'PATCH', body: { is_active: false },
+    });
+    assert.equal(deactivate.status, 200, JSON.stringify(deactivate.payload));
+    const inactiveStockIn = await request('/stock/in', {
+      token: tokens.warehouse, method: 'POST', body: { warehouse_id: chattogram.id, product_id: warehouseProduct.data.id, quantity: '1' },
+    });
+    assert.equal(inactiveStockIn.status, 409);
+    assert.equal(inactiveStockIn.payload.message, 'Cannot receive stock for an inactive product');
+
+    await pool.query('UPDATE warehouses SET is_active = FALSE WHERE id = $1', [chattogram.id]);
+    try {
+      const inactiveWarehouseStockIn = await request('/stock/in', {
+        token: tokens.warehouse, method: 'POST', body: { warehouse_id: chattogram.id, product_id: product10.id, quantity: '1' },
+      });
+      assert.equal(inactiveWarehouseStockIn.status, 409);
+      assert.equal(inactiveWarehouseStockIn.payload.message, 'Cannot receive stock into an inactive warehouse');
+    } finally {
+      await pool.query('UPDATE warehouses SET is_active = TRUE WHERE id = $1', [chattogram.id]);
+    }
+  });
+
   await t.test('stock availability returns restricted fields, low stock, and zero for missing balances', async () => {
     const low = await request(`/stock/availability?warehouse_id=${dhaka.id}&product_id=${product10.id}`, { token: tokens.sales });
     assert.equal(low.status, 200, JSON.stringify(low.payload));

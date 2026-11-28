@@ -63,9 +63,12 @@ async function availability({ page, limit, warehouseId, productId, search }) {
 
 async function stockIn({ warehouse_id, product_id, quantity, note }, actorId) {
   return withTransaction(async (client) => {
-    const product = await client.query('SELECT id FROM products WHERE id = $1 AND is_active = TRUE', [product_id]);
-    const warehouse = await client.query('SELECT id FROM warehouses WHERE id = $1 AND is_active = TRUE', [warehouse_id]);
-    if (!product.rowCount || !warehouse.rowCount) throw httpError('Product or warehouse not found', 404);
+    const product = await client.query('SELECT id, is_active FROM products WHERE id = $1', [product_id]);
+    const warehouse = await client.query('SELECT id, is_active FROM warehouses WHERE id = $1', [warehouse_id]);
+    if (!product.rowCount) throw httpError('Product not found', 404);
+    if (!product.rows[0].is_active) throw httpError('Cannot receive stock for an inactive product', 409);
+    if (!warehouse.rowCount) throw httpError('Warehouse not found', 404);
+    if (!warehouse.rows[0].is_active) throw httpError('Cannot receive stock into an inactive warehouse', 409);
     const stock = await client.query(
       `INSERT INTO warehouse_stock (warehouse_id, product_id, quantity)
        VALUES ($1, $2, $3)

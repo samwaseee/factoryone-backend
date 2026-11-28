@@ -3,7 +3,13 @@ function errorHandler(error, req, res, next) {
     return next(error);
   }
 
-  const status = Number.isInteger(error.status) ? error.status : 500;
+  const postgresErrors = {
+    '23505': { status: 409, message: error.constraint === 'products_sku_key' ? 'A product with this SKU already exists' : 'Duplicate value' },
+    '23503': { status: 409, message: 'Related record does not exist' },
+    '23514': { status: 400, message: 'Value violates a data constraint' },
+  };
+  const mapped = postgresErrors[error.code];
+  const status = mapped?.status ?? (Number.isInteger(error.status) ? error.status : 500);
   if (status >= 500) {
     console.error(error);
   }
@@ -11,11 +17,11 @@ function errorHandler(error, req, res, next) {
   res.status(status).json({
     success: false,
     data: error.details ?? null,
-    message: status === 503
+    message: mapped?.message ?? (status === 503
       ? 'Service unavailable'
       : status >= 500
         ? 'Internal server error'
-        : error.message,
+        : error.message),
   });
 }
 

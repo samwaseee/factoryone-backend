@@ -19,11 +19,33 @@ const poolPath = require.resolve('../src/db/pool');
 require.cache[poolPath] = { id: poolPath, filename: poolPath, loaded: true, exports: { pool: mockPool } };
 const salesOrderService = require('../src/services/salesOrder.service');
 const paymentService = require('../src/services/payment.service');
+const errorHandler = require('../src/middleware/errorHandler');
 
 function setHandler(fn) {
   calls.length = 0;
   handler = fn;
 }
+
+test('PostgreSQL client constraint errors map to sanitized HTTP errors', () => {
+  for (const [code, constraint, expectedStatus, expectedMessage] of [
+    ['23505', 'some_unique_key', 409, 'Duplicate value'],
+    ['23505', 'products_sku_key', 409, 'A product with this SKU already exists'],
+    ['23503', undefined, 409, 'Related record does not exist'],
+    ['23514', undefined, 400, 'Value violates a data constraint'],
+  ]) {
+    let response;
+    const res = {
+      headersSent: false,
+      status(status) { response = { status }; return this; },
+      json(body) { response.body = body; return this; },
+    };
+    errorHandler({ code, constraint, detail: 'sensitive SQL detail', message: 'raw database message' }, {}, res, () => {});
+    assert.equal(response.status, expectedStatus);
+    assert.equal(response.body.message, expectedMessage);
+    assert.equal(JSON.stringify(response.body).includes('sensitive SQL detail'), false);
+    assert.equal(JSON.stringify(response.body).includes('raw database message'), false);
+  }
+});
 
 test('sales order totals are calculated by SQL from product prices', async () => {
   setHandler((sql, params) => {

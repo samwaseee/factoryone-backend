@@ -64,8 +64,8 @@ async function listProducts({ page, limit, search }) {
   const offset = (page - 1) * limit;
   const term = search ? `%${search}%` : null;
   const [items, count] = await Promise.all([
-    pool.query('SELECT * FROM products WHERE ($1::text IS NULL OR name ILIKE $1) ORDER BY name, id LIMIT $2 OFFSET $3', [term, limit, offset]),
-    pool.query('SELECT COUNT(*)::int AS total FROM products WHERE ($1::text IS NULL OR name ILIKE $1)', [term]),
+    pool.query('SELECT * FROM products WHERE ($1::text IS NULL OR name ILIKE $1 OR sku ILIKE $1) ORDER BY name, id LIMIT $2 OFFSET $3', [term, limit, offset]),
+    pool.query('SELECT COUNT(*)::int AS total FROM products WHERE ($1::text IS NULL OR name ILIKE $1 OR sku ILIKE $1)', [term]),
   ]);
   return { items: items.rows, page, limit, total: count.rows[0].total };
 }

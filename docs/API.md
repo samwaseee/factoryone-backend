@@ -50,7 +50,7 @@ Observed examples from the test database:
 {"success":false,"data":{"paid_amount":"50000.00","outstanding_amount":"140000.00"},"message":"Payment exceeds the outstanding amount"}
 ```
 
-`400` means invalid input, `401` means missing/invalid authentication, `403` means the authenticated role or user is not allowed, `404` means the requested record/route was not found, and `409` means a state or balance conflict. Unhandled server/database errors return `500` with message `Internal server error`.
+`400` means invalid input (including database check-constraint violations), `401` means missing/invalid authentication, `403` means the authenticated role or user is not allowed, `404` means the requested record/route was not found, and `409` means a state or balance conflict (including duplicate values and foreign-key violations). Database error details are not returned to clients. Unhandled server/database errors return `500` with message `Internal server error`.
 
 ## Authentication
 
@@ -151,7 +151,7 @@ Response:
 
 ### `GET /products`
 
-- **Query:** `page` integer, `limit` integer, `search` string (matches product name; all optional).
+- **Query:** `page` integer, `limit` integer, `search` string (case-insensitive partial match against product name or SKU; all optional).
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
 
@@ -162,7 +162,7 @@ Response:
 ### `POST /products`
 
 - **Body:** `sku` string, `name` string, `unit_price` decimal string required; `unit` string defaults to `"tonne"`; `reorder_level` decimal string defaults to `"0"`.
-- **Success:** `201`; errors: `400`, `401`, `403`.
+- **Success:** `201`; errors: `400`, `401`, `403`, `409` (duplicate SKU: `"A product with this SKU already exists"`).
 
 Request:
 
@@ -180,7 +180,7 @@ Response:
 
 - **Path:** `id` positive integer.
 - **Body:** Any non-empty subset of `sku` string, `name` string, `unit` string, `unit_price` decimal string, `reorder_level` decimal string, `is_active` boolean. Omitted fields are preserved.
-- **Success:** `200`; errors: `400`, `401`, `403`, `404`.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (duplicate SKU: `"A product with this SKU already exists"`).
 
 Request:
 
@@ -265,7 +265,7 @@ Response:
 
 - **Roles:** `warehouse_officer`, `admin`.
 - **Body:** `warehouse_id` integer, `product_id` integer, `quantity` positive decimal string required; `note` string optional.
-- **Success:** `201`; errors: `400`, `401`, `403`, `404`.
+- **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive product or warehouse).
 
 Request:
 

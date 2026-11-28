@@ -92,6 +92,7 @@ router.get('/availability', authenticate, authorize('sales_officer', 'warehouse_
  *       201: { description: Stock received }
  *       400: { description: Invalid stock receipt }
  *       403: { description: Forbidden }
+ *       409: { description: Inactive product or warehouse }
  */
 router.post('/in', authenticate, authorize('warehouse_officer', 'admin'), validate(stockInSchema), asyncHandler(controller.stockIn));
 
