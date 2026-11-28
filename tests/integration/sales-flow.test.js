@@ -130,6 +130,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(openapiResponse.status, 200);
     assert.equal(openapi.openapi, '3.0.0');
     assert.ok(openapi.paths['/api/v1/sales-orders']);
+    assert.ok(openapi.paths['/api/v1/stock/availability']);
     const accounts = await request('/auth/demo-accounts');
     assert.equal(accounts.status, 200);
     assert.deepEqual(accounts.data.map((account) => account.role).sort(), ['admin', 'manager', 'sales_officer', 'warehouse_officer']);
@@ -147,6 +148,33 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   const chattogram = warehouseByName['Chattogram Main Warehouse'];
   const dhaka = warehouseByName['Dhaka Depot'];
   assert.ok(product10 && product12 && product16 && chattogram && dhaka, 'seeded products and warehouses exist');
+
+  await t.test('stock availability returns restricted fields, low stock, and zero for missing balances', async () => {
+    const low = await request(`/stock/availability?warehouse_id=${dhaka.id}&product_id=${product10.id}`, { token: tokens.sales });
+    assert.equal(low.status, 200, JSON.stringify(low.payload));
+    assert.equal(low.data.items.length, 1);
+    assert.equal(low.data.items[0].available_quantity, '12.000');
+    assert.equal(low.data.items[0].availability_status, 'low');
+    assert.deepEqual(Object.keys(low.data.items[0]).sort(), [
+      'availability_status', 'available_quantity', 'product_id', 'product_name', 'sku', 'unit', 'unit_price', 'warehouse_id', 'warehouse_name',
+    ].sort());
+
+    const noStockProduct = await request('/products', {
+      token: tokens.warehouse, method: 'POST', body: {
+        sku: 'INTEGRATION-NOSTOCK', name: 'Integration No Stock Product', unit: 'tonne', unit_price: '12345.00', reorder_level: '10.000',
+      },
+    });
+    assert.equal(noStockProduct.status, 201, JSON.stringify(noStockProduct.payload));
+    const empty = await request(`/stock/availability?warehouse_id=${chattogram.id}&search=INTEGRATION-NOSTOCK`, { token: tokens.sales });
+    assert.equal(empty.status, 200, JSON.stringify(empty.payload));
+    assert.equal(empty.data.items.length, 1);
+    assert.equal(empty.data.items[0].available_quantity, '0.000');
+    assert.equal(empty.data.items[0].availability_status, 'out_of_stock');
+    assert.deepEqual(Object.keys(empty.data.items[0]).sort(), Object.keys(low.data.items[0]).sort());
+
+    const forbidden = await request('/stock/availability', { token: tokens.employee });
+    assert.equal(forbidden.status, 403);
+  });
 
   let happyCustomer;
   let happyOrder;

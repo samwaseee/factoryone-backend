@@ -33,6 +33,34 @@ async function movements({ page, limit, warehouseId, productId }) {
   return { items: items.rows, page, limit, total: count.rows[0].total };
 }
 
+async function availability({ page, limit, warehouseId, productId, search }) {
+  const offset = (page - 1) * limit;
+  const params = [warehouseId ?? null, productId ?? null, search ? `%${search}%` : null];
+  const fromWhere = `FROM products p
+    JOIN warehouses w ON ($1::int IS NULL OR w.id = $1) AND w.is_active = TRUE
+    LEFT JOIN warehouse_stock ws ON ws.warehouse_id = w.id AND ws.product_id = p.id
+    WHERE p.is_active = TRUE
+      AND ($2::int IS NULL OR p.id = $2)
+      AND ($3::text IS NULL OR p.name ILIKE $3 OR p.sku ILIKE $3)
+      AND ($1::int IS NOT NULL OR ws.product_id IS NOT NULL)`;
+  const [items, count] = await Promise.all([
+    pool.query(
+      `SELECT w.id AS warehouse_id, w.name AS warehouse_name,
+              p.id AS product_id, p.sku, p.name AS product_name, p.unit, p.unit_price,
+              COALESCE(ws.quantity, 0)::numeric(14,3)::text AS available_quantity,
+              CASE
+                WHEN COALESCE(ws.quantity, 0) = 0 THEN 'out_of_stock'
+                WHEN ws.quantity <= p.reorder_level THEN 'low'
+                ELSE 'in_stock'
+              END AS availability_status
+       ${fromWhere}
+       ORDER BY w.name, p.name, p.id LIMIT $4 OFFSET $5`, [...params, limit, offset],
+    ),
+    pool.query(`SELECT COUNT(*)::int AS total ${fromWhere}`, params),
+  ]);
+  return { items: items.rows, page, limit, total: count.rows[0].total };
+}
+
 async function stockIn({ warehouse_id, product_id, quantity, note }, actorId) {
   return withTransaction(async (client) => {
     const product = await client.query('SELECT id FROM products WHERE id = $1 AND is_active = TRUE', [product_id]);
@@ -54,4 +82,4 @@ async function stockIn({ warehouse_id, product_id, quantity, note }, actorId) {
   });
 }
 
-module.exports = { list, movements, stockIn };
+module.exports = { list, movements, availability, stockIn };

@@ -10,12 +10,24 @@ const controller = require('../controllers/stock.controller');
 const router = express.Router();
 const idParam = z.coerce.number().int().positive().optional();
 const stockQuery = z.object({ page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20), warehouse_id: idParam, product_id: idParam });
+const availabilityQuery = stockQuery.extend({ search: z.string().trim().max(150).optional() });
 const quantity = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/).refine((v) => !/^0+(\.0+)?$/.test(v), 'quantity must be greater than zero');
 const stockInSchema = z.object({ warehouse_id: z.coerce.number().int().positive(), product_id: z.coerce.number().int().positive(), quantity, note: z.string().trim().max(2000).optional() });
 function validateStockQuery(req, res, next) {
   const parsed = stockQuery.safeParse(req.query);
   if (!parsed.success) return next(Object.assign(new Error('Invalid stock filters'), { status: 400 }));
   req.stockFilters = { ...parsePagination(parsed.data), warehouseId: parsed.data.warehouse_id ?? null, productId: parsed.data.product_id ?? null };
+  return next();
+}
+function validateAvailabilityQuery(req, res, next) {
+  const parsed = availabilityQuery.safeParse(req.query);
+  if (!parsed.success) return next(Object.assign(new Error('Invalid stock availability filters'), { status: 400 }));
+  req.availabilityFilters = {
+    ...parsePagination(parsed.data),
+    warehouseId: parsed.data.warehouse_id ?? null,
+    productId: parsed.data.product_id ?? null,
+    search: parsed.data.search || null,
+  };
   return next();
 }
 
@@ -44,6 +56,26 @@ router.get('/', authenticate, authorize('warehouse_officer', 'manager', 'admin')
  *       403: { description: Forbidden }
  */
 router.get('/movements', authenticate, authorize('warehouse_officer', 'manager', 'admin'), validateStockQuery, asyncHandler(controller.movements));
+
+/** @swagger
+ * /api/v1/stock/availability:
+ *   get:
+ *     summary: List active products and their available stock by active warehouse
+ *     tags: [Stock]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: warehouse_id, schema: { type: integer, minimum: 1 } }
+ *       - { in: query, name: product_id, schema: { type: integer, minimum: 1 } }
+ *       - { in: query, name: search, description: Search product name or SKU, schema: { type: string } }
+ *       - { in: query, name: page, schema: { type: integer, default: 1 } }
+ *       - { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }
+ *     responses:
+ *       200: { description: Availability retrieved; item fields are limited to warehouse/product identity, price, quantity, and status }
+ *       400: { description: Invalid filters }
+ *       401: { description: Authentication required }
+ *       403: { description: Forbidden }
+ */
+router.get('/availability', authenticate, authorize('sales_officer', 'warehouse_officer', 'manager', 'admin'), validateAvailabilityQuery, asyncHandler(controller.availability));
 
 /** @swagger
  * /api/v1/stock/in:

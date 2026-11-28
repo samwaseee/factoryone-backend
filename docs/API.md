@@ -239,6 +239,18 @@ Response:
 {"success":true,"data":{"items":[{"warehouse_id":1,"warehouse_name":"Chattogram Main Warehouse","product_id":2,"sku":"TMT-12","product_name":"TMT Bar 12mm","unit":"tonne","quantity":"240.000","reorder_level":"20.000","low_stock":false,"updated_at":"2026-11-28T05:30:42.325Z"}],"page":1,"limit":20,"total":1},"message":"Stock balances retrieved successfully"}
 ```
 
+### `GET /stock/availability`
+
+- **Roles:** `sales_officer`, `warehouse_officer`, `manager`, `admin`.
+- **Query:** optional `warehouse_id` and `product_id` positive integers, `search` string (matches product name or SKU), `page`, `limit`.
+- **Body:** None.
+- **Success:** `200`; errors: `400`, `401`, `403`.
+- Each item contains only warehouse/product IDs and names, SKU, unit, `unit_price`, `available_quantity`, and `availability_status`. Money and quantity are decimal strings. Status is `out_of_stock` when quantity is zero, otherwise `low` when quantity is at or below the product reorder threshold, else `in_stock`. With `warehouse_id`, active products without a balance row are included as `0.000` / `out_of_stock`.
+
+```json
+{"success":true,"data":{"items":[{"warehouse_id":2,"warehouse_name":"Dhaka Depot","product_id":1,"sku":"TMT-10","product_name":"TMT Bar 10mm","unit":"tonne","unit_price":"92000.00","available_quantity":"12.000","availability_status":"low"}],"page":1,"limit":20,"total":1},"message":"Stock availability retrieved successfully"}
+```
+
 ### `GET /stock/movements`
 
 - **Query:** optional `warehouse_id` and `product_id` positive integers; `page` and `limit` integers. Results are newest first.
