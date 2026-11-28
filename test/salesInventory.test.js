@@ -46,7 +46,7 @@ test('confirmation returns 409 with products short on stock', async () => {
     if (sql === 'BEGIN' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 };
     if (sql.startsWith('SELECT * FROM sales_orders')) return { rows: [{ id: 5, customer_id: 3, warehouse_id: 2, created_by: 4, status: 'draft', total_amount: '200.00' }], rowCount: 1 };
     if (sql.startsWith('SELECT credit_limit FROM customers')) return { rows: [{ credit_limit: '1000.00' }], rowCount: 1 };
-    if (sql.startsWith('SELECT c.credit_limit::text')) return { rows: [{ credit_limit: '1000.00', outstanding: '0.00', order_total: '200.00', exceeds: false }], rowCount: 1 };
+    if (sql.startsWith('WITH order_balances AS')) return { rows: [{ credit_limit: '1000.00', outstanding: '0.00', order_total: '200.00', exceeds: false }], rowCount: 1 };
     if (sql.startsWith('SELECT product_id, quantity FROM sales_order_items')) return { rows: [{ product_id: 7, quantity: '3.000' }], rowCount: 1 };
     if (sql.startsWith('SELECT product_id FROM warehouse_stock')) return { rows: [], rowCount: 0 };
     if (sql.startsWith('SELECT soi.product_id')) return { rows: [{ product_id: 7, product_name: 'TMT Bar 10mm', requested: '3.000', available: '1.250' }], rowCount: 1 };

@@ -1,0 +1,269 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { test } = require('node:test');
+require('dotenv').config();
+
+const testDatabaseUrl = process.env.DATABASE_URL_TEST;
+const configuredDatabaseUrl = process.env.DATABASE_URL;
+let skipReason;
+if (!testDatabaseUrl) {
+  skipReason = 'DATABASE_URL_TEST is missing; integration tests require an explicitly configured test database.';
+} else if (configuredDatabaseUrl && configuredDatabaseUrl === testDatabaseUrl) {
+  skipReason = 'DATABASE_URL_TEST matches DATABASE_URL; refusing to seed the configured non-test database.';
+}
+
+function runSeed() {
+  const seedPath = path.join(__dirname, '..', '..', 'src', 'db', 'seed.js');
+  const result = spawnSync(process.execPath, [seedPath], {
+    cwd: path.join(__dirname, '..', '..'),
+    encoding: 'utf8',
+    env: { ...process.env, DATABASE_URL: testDatabaseUrl },
+    timeout: 120_000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Test database seed failed (exit ${result.status}).\n${result.stdout}\n${result.stderr}`);
+  }
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve(server.address());
+    });
+  });
+}
+
+function closeServer(server) {
+  if (!server.listening) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+    server.closeIdleConnections?.();
+  });
+}
+
+test('sales flow integration', { skip: skipReason }, async (t) => {
+  // Set the test-only URL before loading the app or pool modules.
+  process.env.DATABASE_URL = testDatabaseUrl;
+  runSeed();
+
+  const app = require('../../src/app');
+  const { pool } = require('../../src/db/pool');
+  const server = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await closeServer(server);
+    await pool.end();
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.once('listening', resolve);
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api/v1`;
+  async function request(route, { token, method = 'GET', body } = {}) {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const payload = await response.json();
+    return { status: response.status, payload, data: payload.data };
+  }
+  async function login(email, role) {
+    const result = await request('/auth/login', {
+      method: 'POST', body: { email, password: 'Demo@123' },
+    });
+    assert.equal(result.status, 200, `login for ${role}: ${JSON.stringify(result.payload)}`);
+    assert.equal(result.data.user.role, role);
+    return result.data.token;
+  }
+  async function getStock(token, warehouseId, productId) {
+    const result = await request(`/stock?warehouse_id=${warehouseId}&product_id=${productId}`, { token });
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    assert.equal(result.data.items.length, 1);
+    return result.data.items[0].quantity;
+  }
+  async function getMovements(token, warehouseId, productId) {
+    const result = await request(`/stock/movements?warehouse_id=${warehouseId}&product_id=${productId}`, { token });
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    return result.data.items;
+  }
+  async function createCustomer(token, name, creditLimit) {
+    const result = await request('/customers', {
+      token, method: 'POST', body: {
+        name, phone: '+8801700000000', address: 'Dhaka, Bangladesh', credit_limit: creditLimit,
+      },
+    });
+    assert.equal(result.status, 201, JSON.stringify(result.payload));
+    return result.data;
+  }
+  async function createOrder(token, customerId, warehouseId, productId, quantity) {
+    const result = await request('/sales-orders', {
+      token, method: 'POST', body: {
+        customer_id: customerId, warehouse_id: warehouseId,
+        items: [{ product_id: productId, quantity }],
+      },
+    });
+    assert.equal(result.status, 201, JSON.stringify(result.payload));
+    return result.data;
+  }
+  async function confirm(token, orderId) {
+    return request(`/sales-orders/${orderId}/confirm`, { token, method: 'POST', body: {} });
+  }
+
+  const tokens = {
+    sales: await login('sales_officer@factoryone.com', 'sales_officer'),
+    warehouse: await login('warehouse_officer@factoryone.com', 'warehouse_officer'),
+    manager: await login('manager@factoryone.com', 'manager'),
+    employee: await login('employee@factoryone.com', 'employee'),
+  };
+
+  const productsResult = await request('/products?limit=100', { token: tokens.sales });
+  assert.equal(productsResult.status, 200);
+  const productBySku = Object.fromEntries(productsResult.data.items.map((product) => [product.sku, product]));
+  const warehousesResult = await request('/warehouses?limit=100', { token: tokens.sales });
+  assert.equal(warehousesResult.status, 200);
+  const warehouseByName = Object.fromEntries(warehousesResult.data.items.map((warehouse) => [warehouse.name, warehouse]));
+  const product10 = productBySku['TMT-10'];
+  const product12 = productBySku['TMT-12'];
+  const product16 = productBySku['TMT-16'];
+  const chattogram = warehouseByName['Chattogram Main Warehouse'];
+  const dhaka = warehouseByName['Dhaka Depot'];
+  assert.ok(product10 && product12 && product16 && chattogram && dhaka, 'seeded products and warehouses exist');
+
+  let happyCustomer;
+  let happyOrder;
+
+  await t.test('happy path: order total, stock ledger, payment totals, double confirm, and paid cancellation', async () => {
+    happyCustomer = await createCustomer(tokens.sales, 'Integration Happy Customer', '10000000.00');
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '240.000');
+    happyOrder = await createOrder(tokens.sales, happyCustomer.id, chattogram.id, product12.id, '50');
+    assert.equal(happyOrder.total_amount, '4750000.00');
+
+    const confirmed = await confirm(tokens.sales, happyOrder.id);
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.payload));
+    assert.equal(confirmed.data.status, 'confirmed');
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '190.000');
+
+    const saleRows = (await getMovements(tokens.warehouse, chattogram.id, product12.id))
+      .filter((movement) => movement.movement_type === 'sale' && movement.reference_id === happyOrder.id);
+    assert.equal(saleRows.length, 1);
+    assert.equal(saleRows[0].balance_after, '190.000');
+
+    const duplicateConfirm = await confirm(tokens.sales, happyOrder.id);
+    assert.equal(duplicateConfirm.status, 409);
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '190.000');
+
+    const firstPayment = await request(`/sales-orders/${happyOrder.id}/payments`, {
+      token: tokens.sales, method: 'POST', body: { amount: '2000000.00', method: 'bank' },
+    });
+    assert.equal(firstPayment.status, 201, JSON.stringify(firstPayment.payload));
+    assert.equal(firstPayment.data.outstanding_amount, '2750000.00');
+
+    const beforeOverpayment = await request(`/payments?order_id=${happyOrder.id}`, { token: tokens.sales });
+    assert.equal(beforeOverpayment.status, 200);
+    assert.equal(beforeOverpayment.data.items.length, 1);
+    const overpayment = await request(`/sales-orders/${happyOrder.id}/payments`, {
+      token: tokens.sales, method: 'POST', body: { amount: '2750000.01', method: 'cash' },
+    });
+    assert.equal(overpayment.status, 409);
+    const afterOverpayment = await request(`/payments?order_id=${happyOrder.id}`, { token: tokens.sales });
+    assert.equal(afterOverpayment.data.items.length, 1, 'rejected overpayment creates no payment row');
+
+    const finalPayment = await request(`/sales-orders/${happyOrder.id}/payments`, {
+      token: tokens.sales, method: 'POST', body: { amount: '2750000.00', method: 'cash' },
+    });
+    assert.equal(finalPayment.status, 201, JSON.stringify(finalPayment.payload));
+    assert.equal(finalPayment.data.outstanding_amount, '0.00');
+
+    const cancelPaid = await request(`/sales-orders/${happyOrder.id}/cancel`, { token: tokens.sales, method: 'POST', body: {} });
+    assert.equal(cancelPaid.status, 409);
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '190.000');
+  });
+
+  await t.test('insufficient stock returns 409 without changing Dhaka stock', async () => {
+    const before = await getStock(tokens.warehouse, dhaka.id, product10.id);
+    assert.equal(before, '12.000');
+    const customer = await createCustomer(tokens.sales, 'Integration Insufficient Stock Customer', '10000000.00');
+    const order = await createOrder(tokens.sales, customer.id, dhaka.id, product10.id, '20');
+    const result = await confirm(tokens.sales, order.id);
+    assert.equal(result.status, 409);
+    assert.equal(result.data.shortages[0].available, '12.000');
+    assert.equal(await getStock(tokens.warehouse, dhaka.id, product10.id), before);
+  });
+
+  let concurrencyWarehouseCustomer;
+  let concurrencyStarter;
+  let concurrencyWinnerId;
+
+  await t.test('concurrency: only one 70-tonne order confirms against 100 tonnes', async () => {
+    concurrencyWarehouseCustomer = await createCustomer(tokens.sales, 'Integration Concurrency Customer', '50000000.00');
+    concurrencyStarter = await createOrder(tokens.sales, concurrencyWarehouseCustomer.id, chattogram.id, product16.id, '25');
+    const starterConfirm = await confirm(tokens.sales, concurrencyStarter.id);
+    assert.equal(starterConfirm.status, 200, JSON.stringify(starterConfirm.payload));
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product16.id), '100.000');
+
+    const orderA = await createOrder(tokens.sales, concurrencyWarehouseCustomer.id, chattogram.id, product16.id, '70');
+    const orderB = await createOrder(tokens.sales, concurrencyWarehouseCustomer.id, chattogram.id, product16.id, '70');
+    const results = await Promise.all([confirm(tokens.sales, orderA.id), confirm(tokens.sales, orderB.id)]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
+    const rejected = results.find((result) => result.status === 409);
+    assert.equal(rejected.data.shortages[0].available, '30.000');
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product16.id), '30.000');
+    const winner = results[0].status === 200 ? orderA : orderB;
+    concurrencyWinnerId = winner.id;
+  });
+
+  await t.test('cancelling an unpaid confirmed order restores stock and records sale_cancel', async () => {
+    const beforeMovements = await getMovements(tokens.warehouse, chattogram.id, product16.id);
+    const cancelResult = await request(`/sales-orders/${concurrencyWinnerId}/cancel`, { token: tokens.sales, method: 'POST', body: {} });
+    assert.equal(cancelResult.status, 200, JSON.stringify(cancelResult.payload));
+    assert.equal(cancelResult.data.status, 'cancelled');
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product16.id), '100.000');
+    const movements = await getMovements(tokens.warehouse, chattogram.id, product16.id);
+    const cancelRows = movements.filter((movement) => movement.movement_type === 'sale_cancel' && movement.reference_id === concurrencyWinnerId);
+    assert.equal(cancelRows.length, 1);
+    assert.equal(cancelRows[0].balance_after, '100.000');
+    assert.ok(beforeMovements.some((movement) => movement.movement_type === 'sale'));
+
+    const starterCancel = await request(`/sales-orders/${concurrencyStarter.id}/cancel`, { token: tokens.sales, method: 'POST', body: {} });
+    assert.equal(starterCancel.status, 200, JSON.stringify(starterCancel.payload));
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product16.id), '125.000');
+  });
+
+  await t.test('role permissions reject unauthorized writes', async () => {
+    const employeeOrder = await request('/sales-orders', {
+      token: tokens.employee, method: 'POST',
+      body: { customer_id: happyCustomer.id, warehouse_id: chattogram.id, items: [{ product_id: product12.id, quantity: '1' }] },
+    });
+    assert.equal(employeeOrder.status, 403);
+
+    const warehousePayment = await request('/sales-orders/1/payments', {
+      token: tokens.warehouse, method: 'POST', body: { amount: '1.00', method: 'cash' },
+    });
+    assert.equal(warehousePayment.status, 403);
+
+    const salesStockIn = await request('/stock/in', {
+      token: tokens.sales, method: 'POST', body: { warehouse_id: chattogram.id, product_id: product12.id, quantity: '1' },
+    });
+    assert.equal(salesStockIn.status, 403);
+  });
+
+  await t.test('credit limit blocks confirmation when outstanding would exceed the limit', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Low Credit Customer', '1000000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '11');
+    assert.equal(order.total_amount, '1045000.00');
+    const before = await getStock(tokens.warehouse, chattogram.id, product12.id);
+    const result = await confirm(tokens.sales, order.id);
+    assert.equal(result.status, 409);
+    assert.equal(result.data.credit_limit, '1000000.00');
+    assert.equal(result.data.outstanding, '0.00');
+    assert.equal(result.data.order_total, '1045000.00');
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), before);
+  });
+});

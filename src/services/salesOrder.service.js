@@ -79,13 +79,21 @@ async function confirm(id, actor) {
 
     await client.query('SELECT credit_limit FROM customers WHERE id = $1 FOR UPDATE', [order.customer_id]);
     const credit = await client.query(
-      `SELECT c.credit_limit::text AS credit_limit,
-         COALESCE((SELECT SUM(o.total_amount) - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id), 0)
-                   FROM sales_orders o WHERE o.customer_id = c.id AND o.status = 'confirmed'), 0)::numeric(14,2)::text AS outstanding,
+      `WITH order_balances AS (
+         SELECT o.id, o.customer_id, o.total_amount - COALESCE(SUM(p.amount), 0) AS outstanding
+         FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id
+         WHERE o.status = 'confirmed'
+         GROUP BY o.id, o.customer_id, o.total_amount
+       ), customer_balances AS (
+         SELECT customer_id, SUM(outstanding) AS outstanding
+         FROM order_balances GROUP BY customer_id
+       )
+       SELECT c.credit_limit::text AS credit_limit,
+         COALESCE(cb.outstanding, 0)::numeric(14,2)::text AS outstanding,
          $2::numeric(14,2)::text AS order_total,
-         (COALESCE((SELECT SUM(o.total_amount) - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id), 0)
-                    FROM sales_orders o WHERE o.customer_id = c.id AND o.status = 'confirmed'), 0) + $2::numeric > c.credit_limit) AS exceeds
-       FROM customers c WHERE c.id = $1`, [order.customer_id, order.total_amount],
+         (COALESCE(cb.outstanding, 0) + $2::numeric > c.credit_limit) AS exceeds
+       FROM customers c LEFT JOIN customer_balances cb ON cb.customer_id = c.id
+       WHERE c.id = $1`, [order.customer_id, order.total_amount],
     );
     if (credit.rows[0].exceeds) {
       throw Object.assign(httpError('Customer credit limit would be exceeded', 409), { details: {
