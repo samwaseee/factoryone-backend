@@ -14,16 +14,16 @@ npm install
 cp .env.example .env
 ```
 
-Set `DATABASE_URL` in `.env` to a PostgreSQL database you can modify. Set `JWT_SECRET` to a long, private random value. The other example values configure port `3000` and enable the demo accounts endpoint.
+Set `DATABASE_URL` in `.env` to a PostgreSQL database you can modify. Set `JWT_SECRET` to a long, private random value (at least 32 characters in production). The example config uses port `3000`, allows no browser origins by default, and keeps demo accounts disabled.
 
 Apply migrations and load the development dataset:
 
 ```sh
 npm run db:migrate
-npm run db:seed
+ALLOW_SEED=true npm run db:seed
 ```
 
-The seed command resets the application tables and inserts demo users, products, warehouses, stock balances, and customers. Use it only with a development database.
+The seed command refuses to run unless `ALLOW_SEED=true`; it prints the target host/database and then resets the application tables and inserts demo users, products, warehouses, stock balances, and customers. Use it only with a development or dedicated test database.
 
 Start the API:
 
@@ -51,7 +51,7 @@ postgresql://USER:PASSWORD@HOST/DATABASE?uselibpqcompat=true&sslmode=require
 
 ## Demo accounts
 
-`GET /api/v1/auth/demo-accounts` is disabled by default and returns `404`. Set `ENABLE_DEMO_ACCOUNTS=true` to enable the endpoint and list the seeded accounts. The seeded password is `Demo@123` for each account:
+`ENABLE_DEMO_ACCOUNTS` defaults to `false`; `GET /api/v1/auth/demo-accounts` then returns `404`. Set `ENABLE_DEMO_ACCOUNTS=true` only in environments where exposing demo account names is intended. The seeded password is `Demo@123` for each account:
 
 | Role | Email |
 | --- | --- |
@@ -100,3 +100,29 @@ npm run test:integration
 ```
 
 Integration tests require `DATABASE_URL_TEST` to point at a dedicated database whose name ends in `_test`. They run migrations and seed that database, and refuse to run if the test URL matches `DATABASE_URL`. Seeding truncates `stock_transfer_items`, `stock_transfers`, `payments`, `sales_order_items`, `sales_orders`, `stock_movements`, `warehouse_stock`, `customers`, `products`, `warehouses`, `audit_logs`, `approval_steps`, `attendance`, `approval_requests`, `approval_history`, `notifications`, `user_shifts`, `leave_requests`, `users`, `shifts`, and `departments`.
+
+## Deploy to Render + Neon
+
+Create a Render web service connected to this repository and a Neon PostgreSQL database. Set these Render environment variables:
+
+- `NODE_ENV=production`
+- `DATABASE_URL` to the Neon connection string (preserve its SSL query options; use the pooled Neon URL if desired)
+- `JWT_SECRET` to a private random value of at least 32 characters
+- `ENABLE_DEMO_ACCOUNTS=false`
+- `CORS_ORIGINS` to comma-separated exact browser origins, or leave it empty if no browser clients should call the API
+
+Render supplies `PORT`; the server binds to `0.0.0.0` and trusts the first proxy. Set the Render health check path to `/api/v1/health`.
+
+Use build command `npm ci` and start command `npm start`. Run schema changes from a trusted PC against the production URL with `DATABASE_URL` set to the Neon URL:
+
+```sh
+npm run migrate
+```
+
+Create or rotate the admin account against the same URL by setting `ADMIN_EMAIL` and `ADMIN_PASSWORD` (at least 12 characters), then run:
+
+```sh
+npm run create-admin
+```
+
+The `seed` command truncates application tables. It is never part of deployment or startup; only run it manually against a disposable database after setting `ALLOW_SEED=true`, and verify its printed target first.

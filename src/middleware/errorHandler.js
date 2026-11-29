@@ -10,13 +10,14 @@ function errorHandler(error, req, res, next) {
   };
   const mapped = postgresErrors[error.code];
   const status = mapped?.status ?? (Number.isInteger(error.status) ? error.status : 500);
+  const production = process.env.NODE_ENV === 'production';
   if (status >= 500) {
-    console.error(error);
+    console.error(production ? error.message : error);
   }
 
   res.status(status).json({
     success: false,
-    data: error.details ?? null,
+    data: production && status >= 500 ? null : (error.details ?? null),
     message: mapped?.message ?? (status === 503
       ? 'Service unavailable'
       : status >= 500

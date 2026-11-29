@@ -1,4 +1,5 @@
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { z } = require('zod');
 const {
   getDemoAccounts,
@@ -9,6 +10,13 @@ const authenticate = require('../middleware/authenticate');
 const asyncHandler = require('../utils/asyncHandler');
 
 const router = express.Router();
+const loginRateLimit = rateLimit({
+  windowMs: 60_000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { success: false, data: null, message: 'Too many login attempts; please try again later' },
+});
 const loginSchema = z.object({
   email: z.string().trim().email().transform((email) => email.toLowerCase()),
   password: z.string().min(1),
@@ -53,7 +61,7 @@ function validateLogin(req, res, next) {
  *       401:
  *         description: Invalid email or password
  */
-router.post('/login', validateLogin, asyncHandler(login));
+router.post('/login', loginRateLimit, validateLogin, asyncHandler(login));
 
 /**
  * @swagger

@@ -17,7 +17,20 @@ const demoUsers = [
   { fullName: 'Demo Employee 4', email: 'employee4@factoryone.com', role: 'employee', department: 'Production', manager: 'manager@factoryone.com' },
 ];
 
+function describeTarget() {
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    return `${url.hostname}/${decodeURIComponent(url.pathname.slice(1))}`;
+  } catch {
+    return 'an invalid or missing DATABASE_URL';
+  }
+}
+
 async function seed() {
+  if (process.env.ALLOW_SEED !== 'true') {
+    throw new Error('Refusing to seed: set ALLOW_SEED=true explicitly to allow truncating the target database.');
+  }
+  console.log(`Seed target: ${describeTarget()}`);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');

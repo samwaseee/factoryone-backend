@@ -26,7 +26,7 @@ function runSeed() {
   const result = spawnSync(process.execPath, [seedPath], {
     cwd: path.join(__dirname, '..', '..'),
     encoding: 'utf8',
-    env: { ...process.env, DATABASE_URL: testDatabaseUrl },
+    env: { ...process.env, DATABASE_URL: testDatabaseUrl, ALLOW_SEED: 'true' },
     timeout: 120_000,
   });
   if (result.error) throw result.error;
