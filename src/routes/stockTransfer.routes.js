@@ -67,7 +67,7 @@ function validateId(req, res, next) {
  *       400: { description: Invalid transfer request }
  *       403: { description: Forbidden }
  *       404: { description: Warehouse or product not found }
- *       409: { description: Inactive warehouse or product }
+ *       409: { description: Inactive warehouse or product, or insufficient source stock with a shortages array }
  */
 router.post('/', authenticate, authorize('warehouse_officer', 'admin'), validateBody, asyncHandler(controller.create));
 

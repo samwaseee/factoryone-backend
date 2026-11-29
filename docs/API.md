@@ -2,7 +2,7 @@
 
 Base path: `/api/v1`. Send JSON bodies with `Content-Type: application/json`. Authenticated routes use `Authorization: Bearer <token>` from `POST /auth/login`.
 
-The examples below were captured from this app running against `DATABASE_URL_TEST` on 2026-11-28. Their IDs, values, timestamps, and messages are actual responses. The login token is redacted; its type and surrounding response are unchanged. All successful API responses use `{ "success": true, "data": ..., "message": "..." }`.
+The pre-existing endpoint examples below were captured from this app running against `DATABASE_URL_TEST` on 2026-11-28. The dashboard and stock adjustment examples are illustrative response shapes. The login token is redacted; its type and surrounding response are unchanged. All successful API responses use `{ "success": true, "data": ..., "message": "..." }`.
 
 ## Data types
 
@@ -14,7 +14,7 @@ The examples below were captured from this app running against `DATABASE_URL_TES
 
 ## Errors
 
-All errors have this envelope. `data` is `null` unless an operation supplies conflict details.
+All errors have this envelope. `data` is `null` unless an operation supplies conflict details or Zod validation errors. Zod validation failures keep the `Invalid body`, `Invalid query`, or `Invalid params` message and include dotted field paths with safe validation messages in `data.errors`. Default regex validation messages are normalized to `Invalid format`; custom regex messages are retained.
 
 ```json
 {"success":false,"data":null,"message":"Forbidden"}
@@ -24,6 +24,12 @@ Observed examples from the test database:
 
 ```json
 {"success":false,"data":null,"message":"Invalid body"}
+```
+
+For example, an initial payment with more than two decimal places returns:
+
+```json
+{"success":false,"data":{"errors":[{"field":"initial_payment.amount","message":"Invalid input"}]},"message":"Invalid body"}
 ```
 
 ```json
@@ -52,6 +58,35 @@ Observed examples from the test database:
 
 `400` means invalid input (including database check-constraint violations), `401` means missing/invalid authentication, `403` means the authenticated role or user is not allowed, `404` means the requested record/route was not found, and `409` means a state or balance conflict (including duplicate values and foreign-key violations). Database error details are not returned to clients. Unhandled server/database errors return `500` with message `Internal server error`.
 
+## Dashboard
+
+### `GET /dashboard/summary`
+
+- **Roles:** `admin`, `manager`, `sales_officer`, `warehouse_officer`. Other roles receive `403`.
+- **Body:** None.
+- **Success:** `200`; errors: `401`, `403`.
+- Sales and collections use the Asia/Dhaka day and month. Sales include confirmed orders by `confirmed_at`; collections include payments on confirmed orders by `received_at`. Receivables sum positive confirmed order balances.
+- Admins and managers receive every section. Sales officers receive their own sales, collections, and receivables; `inventory` and `transfers` are `null`. Warehouse officers receive inventory and transfers; `sales`, `collections`, and `receivables` are `null`.
+- `low_stock_count` includes all qualifying active product/warehouse rows. `low_stock_items` shows up to ten items ordered by lowest quantity-to-reorder-level ratio. Money and quantities are decimal strings.
+
+Admin and manager response shape:
+
+```json
+{"success":true,"data":{"as_of":"2026-11-29T05:30:00.000Z","sales":{"today_total":"190000.00","month_total":"950000.00","today_orders":1,"month_orders":5},"collections":{"today_total":"50000.00","month_total":"250000.00"},"receivables":{"total_outstanding":"700000.00","customers_with_dues":3},"inventory":{"low_stock_count":1,"low_stock_items":[{"warehouse_id":2,"warehouse_name":"Dhaka Depot","product_id":1,"sku":"TMT-10","product_name":"TMT Bar 10mm","quantity":"12.000","reorder_level":"20.000","unit":"tonne"}]},"transfers":{"pending_count":2}},"message":"Dashboard summary retrieved successfully"}
+```
+
+Sales officer response shape (totals are scoped to the caller's orders):
+
+```json
+{"success":true,"data":{"as_of":"2026-11-29T05:30:00.000Z","sales":{"today_total":"190000.00","month_total":"950000.00","today_orders":1,"month_orders":5},"collections":{"today_total":"50000.00","month_total":"250000.00"},"receivables":{"total_outstanding":"700000.00","customers_with_dues":3},"inventory":null,"transfers":null},"message":"Dashboard summary retrieved successfully"}
+```
+
+Warehouse officer response shape:
+
+```json
+{"success":true,"data":{"as_of":"2026-11-29T05:30:00.000Z","sales":null,"collections":null,"receivables":null,"inventory":{"low_stock_count":1,"low_stock_items":[{"warehouse_id":2,"warehouse_name":"Dhaka Depot","product_id":1,"sku":"TMT-10","product_name":"TMT Bar 10mm","quantity":"12.000","reorder_level":"20.000","unit":"tonne"}]},"transfers":{"pending_count":2}},"message":"Dashboard summary retrieved successfully"}
+```
+
 ## Authentication
 
 ### `POST /auth/login`
@@ -77,7 +112,7 @@ Observed examples from the test database:
 
 ### `GET /auth/demo-accounts`
 
-- **Roles:** Public; the route returns `404` when `ENABLE_DEMO_ACCOUNTS` is not `true`.
+- **Roles:** Public; disabled by default. Set `ENABLE_DEMO_ACCOUNTS=true` to enable it; otherwise the route returns `404`.
 - **Query/body:** None.
 - **Success:** `200`; errors: `404` when disabled.
 
@@ -121,7 +156,7 @@ Response:
 - **Path:** `id` positive integer.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`.
-- `total_ordered`, `total_paid`, and `outstanding` are SQL-computed decimal strings.
+- `total_ordered` sums confirmed orders only; `total_paid` sums their payments, and `outstanding` sums their unpaid balances. These SQL-computed decimal strings satisfy `total_ordered - total_paid = outstanding`.
 
 ```json
 {"success":true,"data":{"id":7,"name":"API Example Customer","phone":"+8801711112233","address":"Agrabad, Chattogram","credit_limit":"10000000.00","is_active":true,"created_by":5,"created_at":"2026-11-28T05:30:46.878Z","total_ordered":"190000.00","total_paid":"50000.00","outstanding":"140000.00"},"message":"Customer retrieved successfully"}
@@ -279,9 +314,28 @@ Response:
 {"success":true,"data":{"balance":"241.125","movement":{"id":"11","warehouse_id":1,"product_id":2,"movement_type":"stock_in","quantity_change":"1.125","balance_after":"241.125","reference_type":null,"reference_id":null,"note":"API documentation example receipt","created_by":4,"created_at":"2026-11-28T05:30:47.749Z"}},"message":"Stock received successfully"}
 ```
 
+### `POST /stock/adjustments`
+
+- **Roles:** `warehouse_officer`, `admin`.
+- **Body:** `warehouse_id` and `product_id` positive integers, `quantity_change` a non-zero signed decimal string with up to three fractional digits, and required `reason` string of at least three characters.
+- **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive product/warehouse or the resulting balance would be negative).
+- The balance, `adjustment` stock movement, and audit log are written in one transaction. A missing balance row starts at zero for positive adjustments.
+
+Request:
+
+```json
+{"warehouse_id":1,"product_id":2,"quantity_change":"-0.500","reason":"Cycle count correction"}
+```
+
+Response:
+
+```json
+{"success":true,"data":{"balance":"239.500","movement":{"id":"12","warehouse_id":1,"product_id":2,"movement_type":"adjustment","quantity_change":"-0.500","balance_after":"239.500","reference_type":"adjustment","reference_id":null,"note":"Cycle count correction","created_by":4,"created_at":"2026-11-29T05:30:00.000Z"}},"message":"Stock adjusted successfully"}
+```
+
 ## Stock transfers
 
-`warehouse_officer` and `admin` can submit transfers. Submissions create a pending approval request and notify an active manager with the fewest pending approvals; an active admin is selected if no manager is available. Warehouse officers can list and view only their own transfers; managers and admins can view all. Inventory is not reserved when a transfer is submitted. Stock is checked when the assigned approver approves it.
+`warehouse_officer` and `admin` can submit transfers. Submission rejects any item that exceeds the current source-warehouse balance with `409` and a `data.shortages` array; no transfer or item rows are created. A valid submission creates a pending approval request and notifies an active manager with the fewest pending approvals; an active admin is selected if no manager is available. Warehouse officers can list and view only their own transfers; managers and admins can view all. Inventory is not reserved when a transfer is submitted, so stock is checked again at approval time with row locks.
 
 ### `POST /stock-transfers`
 
@@ -342,13 +396,13 @@ Approvers decide through `POST /approvals/:id/decision`. For example, the captur
 {"success":true,"data":{"id":2,"type":"stock_transfer","reference_id":1,"requester_id":4,"approver_id":1,"status":"approved","comment":null,"created_at":"2026-11-28T13:31:13.163Z","decided_at":"2026-11-28T13:31:14.444Z"},"message":"Request approved successfully"}
 ```
 
-An insufficient-stock response is `409`; it contains a `data.shortages` array and leaves the transfer and approval pending. A captured shortage response was:
+An insufficient-stock response during submission or approval is `409` with this shape:
 
 ```json
 {"success":false,"data":{"shortages":[{"product_id":1,"product_name":"TMT Bar 10mm","requested":"500.000","available":"180.000"}]},"message":"Insufficient stock for stock transfer"}
 ```
 
-The balance updates, transfer ledger movements, approval decision, and notifications commit together.
+If approval finds a shortage, the transfer and approval remain pending and no stock movements are written. The assigned manager can subsequently reject the request with a comment; the requester receives a rejection notification. Successful approvals commit balance updates, transfer ledger movements, the approval decision, and notifications together.
 
 ## Sales orders
 
@@ -394,11 +448,19 @@ Response:
 ### `POST /sales-orders/:id/confirm`
 
 - **Path:** `id` positive integer.
-- **Body:** Empty; no fields are required.
-- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (insufficient stock, credit limit, or non-draft order).
+- **Body:** Optional. Omit it or send `{}` to confirm without an initial payment. Optional `initial_payment` has a positive `amount` as either a decimal string (up to two decimal places) or a JSON number (up to two decimal places; converted to a decimal string), required `method` (`cash`, `bank`, or `mobile`), and optional `reference` string.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (insufficient stock, credit limit, initial payment above the order total, or non-draft order). Credit is checked against the order total less the initial payment. Confirmation, stock deduction, and initial payment are committed in one transaction.
+
+Request:
 
 ```json
-{"success":true,"data":{"id":1,"order_no":"SO-000001","customer_id":7,"warehouse_id":1,"status":"confirmed","total_amount":"190000.00","note":"API documentation example order","created_by":5,"created_at":"2026-11-28T05:30:48.123Z","confirmed_at":"2026-11-28T05:30:48.821Z","cancelled_at":null},"message":"Sales order confirmed successfully"}
+{"initial_payment":{"amount":"95000.00","method":"cash","reference":"CASH-001"}}
+```
+
+Response:
+
+```json
+{"success":true,"data":{"id":1,"order_no":"SO-000001","customer_id":7,"warehouse_id":1,"status":"confirmed","total_amount":"190000.00","note":"API documentation example order","created_by":5,"created_at":"2026-11-28T05:30:48.123Z","confirmed_at":"2026-11-28T05:30:48.821Z","cancelled_at":null,"paid_amount":"95000.00","outstanding_amount":"95000.00"},"message":"Sales order confirmed successfully"}
 ```
 
 ### `POST /sales-orders/:id/cancel`

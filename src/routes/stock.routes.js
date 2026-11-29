@@ -13,6 +13,11 @@ const stockQuery = z.object({ page: z.coerce.number().int().positive().optional(
 const availabilityQuery = stockQuery.extend({ search: z.string().trim().max(150).optional() });
 const quantity = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/).refine((v) => !/^0+(\.0+)?$/.test(v), 'quantity must be greater than zero');
 const stockInSchema = z.object({ warehouse_id: z.coerce.number().int().positive(), product_id: z.coerce.number().int().positive(), quantity, note: z.string().trim().max(2000).optional() });
+const quantityChange = z.string().regex(/^[+-]?\d{1,11}(\.\d{1,3})?$/).refine((value) => Number(value) !== 0, 'quantity_change must be non-zero');
+const adjustmentSchema = z.object({
+  warehouse_id: z.coerce.number().int().positive(), product_id: z.coerce.number().int().positive(),
+  quantity_change: quantityChange, reason: z.string().trim().min(3).max(2000),
+});
 function validateStockQuery(req, res, next) {
   const parsed = stockQuery.safeParse(req.query);
   if (!parsed.success) return next(Object.assign(new Error('Invalid stock filters'), { status: 400 }));
@@ -95,5 +100,26 @@ router.get('/availability', authenticate, authorize('sales_officer', 'warehouse_
  *       409: { description: Inactive product or warehouse }
  */
 router.post('/in', authenticate, authorize('warehouse_officer', 'admin'), validate(stockInSchema), asyncHandler(controller.stockIn));
+
+/** @swagger
+ * /api/v1/stock/adjustments:
+ *   post:
+ *     summary: Adjust a warehouse stock balance with a reason and audit record
+ *     tags: [Stock]
+ *     security: [{ bearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { type: object, required: [warehouse_id, product_id, quantity_change, reason], properties: { warehouse_id: { type: integer, minimum: 1 }, product_id: { type: integer, minimum: 1 }, quantity_change: { type: string, description: Signed non-zero decimal quantity with up to three fractional digits }, reason: { type: string, minLength: 3 } } }
+ *     responses:
+ *       201: { description: Stock adjustment recorded }
+ *       400: { description: Invalid adjustment }
+ *       401: { description: Authentication required }
+ *       403: { description: Forbidden }
+ *       404: { description: Product or warehouse not found }
+ *       409: { description: Inactive product or warehouse, or adjustment would make stock negative }
+ */
+router.post('/adjustments', authenticate, authorize('warehouse_officer', 'admin'), validate(adjustmentSchema), asyncHandler(controller.adjustment));
 
 module.exports = router;

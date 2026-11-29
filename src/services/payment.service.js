@@ -2,38 +2,42 @@ const { pool } = require('../db/pool');
 const { httpError } = require('./approval/approval.service');
 const { withTransaction } = require('./transaction');
 
-async function create(orderId, input, actor) {
-  return withTransaction(async (client) => {
+async function createWithClient(client, orderId, input, actor, order = null) {
+  if (!order) {
     const found = await client.query('SELECT * FROM sales_orders WHERE id = $1 FOR UPDATE', [orderId]);
-    const order = found.rows[0];
-    if (!order) throw httpError('Sales order not found', 404);
-    if (actor.role === 'sales_officer' && Number(order.created_by) !== Number(actor.id)) throw httpError('Forbidden', 403);
-    if (order.status !== 'confirmed') throw httpError('Payments can only be recorded for confirmed orders', 409);
-    const result = await client.query(
-      `WITH paid AS (SELECT COALESCE(SUM(amount), 0) AS amount FROM payments WHERE order_id = $1)
-       SELECT (paid.amount + $2::numeric <= $3::numeric) AS valid,
-              paid.amount::numeric(14,2)::text AS paid_amount,
-              ($3::numeric - paid.amount)::numeric(14,2)::text AS outstanding_amount
-       FROM paid`, [orderId, input.amount, order.total_amount],
-    );
-    if (!result.rows[0].valid) throw Object.assign(httpError('Payment exceeds the outstanding amount', 409), { details: { paid_amount: result.rows[0].paid_amount, outstanding_amount: result.rows[0].outstanding_amount } });
-    const inserted = await client.query(
-      `INSERT INTO payments (order_id, customer_id, amount, method, reference, received_by)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [orderId, order.customer_id, input.amount, input.method, input.reference ?? null, actor.id],
-    );
-    const totals = await client.query(
-      `SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS paid_amount,
-              (o.total_amount - COALESCE(SUM(amount), 0))::numeric(14,2)::text AS outstanding_amount
-       FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id WHERE o.id = $1 GROUP BY o.id`, [orderId],
-    );
-    await client.query(
-      `INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, metadata)
-       VALUES ($1, 'payment', $2, 'received', $3)`,
-      [actor.id, inserted.rows[0].id, JSON.stringify({ order_id: orderId, amount: input.amount, method: input.method })],
-    );
-    return { ...inserted.rows[0], ...totals.rows[0] };
-  });
+    order = found.rows[0];
+  }
+  if (!order) throw httpError('Sales order not found', 404);
+  if (actor.role === 'sales_officer' && Number(order.created_by) !== Number(actor.id)) throw httpError('Forbidden', 403);
+  if (order.status !== 'confirmed') throw httpError('Payments can only be recorded for confirmed orders', 409);
+  const result = await client.query(
+    `WITH paid AS (SELECT COALESCE(SUM(amount), 0) AS amount FROM payments WHERE order_id = $1)
+     SELECT (paid.amount + $2::numeric <= $3::numeric) AS valid,
+            paid.amount::numeric(14,2)::text AS paid_amount,
+            ($3::numeric - paid.amount)::numeric(14,2)::text AS outstanding_amount
+     FROM paid`, [orderId, input.amount, order.total_amount],
+  );
+  if (!result.rows[0].valid) throw Object.assign(httpError('Payment exceeds the outstanding amount', 409), { details: { paid_amount: result.rows[0].paid_amount, outstanding_amount: result.rows[0].outstanding_amount } });
+  const inserted = await client.query(
+    `INSERT INTO payments (order_id, customer_id, amount, method, reference, received_by)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [orderId, order.customer_id, input.amount, input.method, input.reference ?? null, actor.id],
+  );
+  const totals = await client.query(
+    `SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS paid_amount,
+            (o.total_amount - COALESCE(SUM(amount), 0))::numeric(14,2)::text AS outstanding_amount
+     FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id WHERE o.id = $1 GROUP BY o.id`, [orderId],
+  );
+  await client.query(
+    `INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, metadata)
+     VALUES ($1, 'payment', $2, 'received', $3)`,
+    [actor.id, inserted.rows[0].id, JSON.stringify({ order_id: orderId, amount: input.amount, method: input.method })],
+  );
+  return { ...inserted.rows[0], ...totals.rows[0] };
+}
+
+async function create(orderId, input, actor) {
+  return withTransaction((client) => createWithClient(client, orderId, input, actor));
 }
 
 async function list({ page, limit, customerId, orderId, from, to, actor }) {
@@ -88,4 +92,4 @@ async function customerLedger(customerId, { page, limit, actor }) {
   return { items: ledger.rows, page, limit, total: Number(count.rows[0].total) };
 }
 
-module.exports = { create, list, customerLedger };
+module.exports = { create, createWithClient, list, customerLedger };

@@ -1,6 +1,7 @@
 const { pool } = require('../db/pool');
 const { httpError } = require('./approval/approval.service');
 const { withTransaction } = require('./transaction');
+const paymentService = require('./payment.service');
 
 async function create({ customer_id, warehouse_id, items, note }, actor) {
   return withTransaction(async (client) => {
@@ -69,13 +70,17 @@ async function detail(id, actor) {
   return { ...order, items: items.rows, payments: payments.rows };
 }
 
-async function confirm(id, actor) {
+async function confirm(id, actor, input = {}) {
   return withTransaction(async (client) => {
     const found = await client.query('SELECT * FROM sales_orders WHERE id = $1 FOR UPDATE', [id]);
     const order = found.rows[0];
     if (!order) throw httpError('Sales order not found', 404);
     if (actor.role === 'sales_officer' && Number(order.created_by) !== Number(actor.id)) throw httpError('Forbidden', 403);
     if (order.status !== 'draft') throw httpError('Sales order is not a draft', 409);
+
+    if (input.initial_payment && Number(input.initial_payment.amount) > Number(order.total_amount)) {
+      throw httpError('Initial payment exceeds the sales order total', 409);
+    }
 
     await client.query('SELECT credit_limit FROM customers WHERE id = $1 FOR UPDATE', [order.customer_id]);
     const credit = await client.query(
@@ -91,15 +96,17 @@ async function confirm(id, actor) {
        SELECT c.credit_limit::text AS credit_limit,
          COALESCE(cb.outstanding, 0)::numeric(14,2)::text AS outstanding,
          $2::numeric(14,2)::text AS order_total,
-         (COALESCE(cb.outstanding, 0) + $2::numeric > c.credit_limit) AS exceeds
+         (COALESCE(cb.outstanding, 0) + $2::numeric - $3::numeric > c.credit_limit) AS exceeds
        FROM customers c LEFT JOIN customer_balances cb ON cb.customer_id = c.id
-       WHERE c.id = $1`, [order.customer_id, order.total_amount],
+       WHERE c.id = $1`, [order.customer_id, order.total_amount, input.initial_payment?.amount ?? 0],
     );
     if (credit.rows[0].exceeds) {
-      throw Object.assign(httpError('Customer credit limit would be exceeded', 409), { details: {
+      const details = {
         credit_limit: credit.rows[0].credit_limit, outstanding: credit.rows[0].outstanding,
         order_total: credit.rows[0].order_total,
-      } });
+      };
+      if (input.initial_payment) details.initial_payment = input.initial_payment.amount;
+      throw Object.assign(httpError('Customer credit limit would be exceeded', 409), { details });
     }
 
     const itemRows = await client.query('SELECT product_id, quantity FROM sales_order_items WHERE order_id = $1 ORDER BY product_id', [id]);
@@ -130,12 +137,20 @@ async function confirm(id, actor) {
       );
     }
     const updatedOrder = await client.query("UPDATE sales_orders SET status = 'confirmed', confirmed_at = NOW() WHERE id = $1 RETURNING *", [id]);
+    if (input.initial_payment) {
+      await paymentService.createWithClient(client, id, input.initial_payment, actor, updatedOrder.rows[0]);
+    }
+    const totalsResult = await client.query(
+      `SELECT COALESCE(SUM(p.amount), 0)::numeric(14,2)::text AS paid_amount,
+              (o.total_amount - COALESCE(SUM(p.amount), 0))::numeric(14,2)::text AS outstanding_amount
+       FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id WHERE o.id = $1 GROUP BY o.id`, [id],
+    );
     await client.query(
       `INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, old_status, new_status, metadata)
        VALUES ($1, 'sales_order', $2, 'confirmed', 'draft', 'confirmed', $3)`,
       [actor.id, id, JSON.stringify({ order_no: order.order_no })],
     );
-    return updatedOrder.rows[0];
+    return { ...updatedOrder.rows[0], ...totalsResult.rows[0] };
   });
 }
 

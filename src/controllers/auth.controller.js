@@ -23,6 +23,11 @@ async function getMe(req, res) {
 }
 
 async function getDemoAccounts(req, res) {
+  if (process.env.ENABLE_DEMO_ACCOUNTS !== 'true') {
+    const error = new Error('Not found');
+    error.status = 404;
+    throw error;
+  }
   const accounts = await listDemoAccounts();
   res.status(200).json({
     success: true,

@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { z } = require('zod');
 
 const calls = [];
 let handler;
@@ -20,11 +21,27 @@ require.cache[poolPath] = { id: poolPath, filename: poolPath, loaded: true, expo
 const salesOrderService = require('../src/services/salesOrder.service');
 const paymentService = require('../src/services/payment.service');
 const errorHandler = require('../src/middleware/errorHandler');
+const validate = require('../src/utils/validate');
 
 function setHandler(fn) {
   calls.length = 0;
   handler = fn;
 }
+
+test('validator replaces default regex messages and preserves custom regex messages', () => {
+  function validationError(schema) {
+    let error;
+    validate(schema)({ body: { code: 'bad value' } }, {}, (nextError) => { error = nextError; });
+    return error;
+  }
+
+  const defaultRegex = validationError(z.object({ code: z.string().regex(/^[A-Z]+$/) }));
+  assert.equal(defaultRegex.status, 400);
+  assert.deepEqual(defaultRegex.details.errors, [{ field: 'code', message: 'Invalid format' }]);
+
+  const customRegex = validationError(z.object({ code: z.string().regex(/^[A-Z]+$/, 'Code must use uppercase letters') }));
+  assert.equal(customRegex.details.errors[0].message, 'Code must use uppercase letters');
+});
 
 test('PostgreSQL client constraint errors map to sanitized HTTP errors', () => {
   for (const [code, constraint, expectedStatus, expectedMessage] of [

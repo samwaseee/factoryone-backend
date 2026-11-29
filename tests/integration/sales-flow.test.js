@@ -6,11 +6,19 @@ require('dotenv').config();
 
 const testDatabaseUrl = process.env.DATABASE_URL_TEST;
 const configuredDatabaseUrl = process.env.DATABASE_URL;
+let testDatabaseName;
+try {
+  testDatabaseName = testDatabaseUrl ? decodeURIComponent(new URL(testDatabaseUrl).pathname.slice(1)) : null;
+} catch {
+  testDatabaseName = null;
+}
 let skipReason;
 if (!testDatabaseUrl) {
   skipReason = 'DATABASE_URL_TEST is missing; integration tests require an explicitly configured test database.';
 } else if (configuredDatabaseUrl && configuredDatabaseUrl === testDatabaseUrl) {
   skipReason = 'DATABASE_URL_TEST matches DATABASE_URL; refusing to seed the configured non-test database.';
+} else if (!testDatabaseName?.endsWith('_test')) {
+  skipReason = `DATABASE_URL_TEST must name a database ending in _test; found ${testDatabaseName || 'an invalid database URL'}. Refusing to migrate or seed it.`;
 }
 
 function runSeed() {
@@ -128,8 +136,8 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(result.status, 201, JSON.stringify(result.payload));
     return result.data;
   }
-  async function confirm(token, orderId) {
-    return request(`/sales-orders/${orderId}/confirm`, { token, method: 'POST', body: {} });
+  async function confirm(token, orderId, body) {
+    return request(`/sales-orders/${orderId}/confirm`, { token, method: 'POST', ...(body === undefined ? {} : { body }) });
   }
 
   const tokens = {
@@ -149,7 +157,15 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.ok(openapi.paths['/api/v1/stock/availability']);
     assert.ok(openapi.paths['/api/v1/stock-transfers']);
     assert.ok(openapi.paths['/api/v1/stock-transfers/{id}/cancel']);
+    const enabledFlag = process.env.ENABLE_DEMO_ACCOUNTS;
+    delete process.env.ENABLE_DEMO_ACCOUNTS;
+    const disabledAccounts = await request('/auth/demo-accounts');
+    assert.equal(disabledAccounts.status, 404, JSON.stringify(disabledAccounts.payload));
+    assert.deepEqual(disabledAccounts.payload, { success: false, data: null, message: 'Not found' });
+    process.env.ENABLE_DEMO_ACCOUNTS = 'true';
     const accounts = await request('/auth/demo-accounts');
+    if (enabledFlag === undefined) delete process.env.ENABLE_DEMO_ACCOUNTS;
+    else process.env.ENABLE_DEMO_ACCOUNTS = enabledFlag;
     assert.equal(accounts.status, 200);
     assert.deepEqual(accounts.data.map((account) => account.role).sort(), ['admin', 'manager', 'sales_officer', 'warehouse_officer']);
   });
@@ -270,6 +286,142 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(forbidden.status, 403);
   });
 
+  await t.test('dashboard summary is role-scoped and uses Dhaka day boundaries', async () => {
+    const beforeAdmin = await request('/dashboard/summary', { token: tokens.admin });
+    const beforeSales = await request('/dashboard/summary', { token: tokens.sales });
+    const beforeWarehouse = await request('/dashboard/summary', { token: tokens.warehouse });
+    assert.equal(beforeAdmin.status, 200, JSON.stringify(beforeAdmin.payload));
+    assert.equal(beforeSales.status, 200, JSON.stringify(beforeSales.payload));
+    assert.equal(beforeWarehouse.status, 200, JSON.stringify(beforeWarehouse.payload));
+    assert.equal(beforeSales.data.inventory, null);
+    assert.equal(beforeSales.data.transfers, null);
+    assert.equal(beforeWarehouse.data.sales, null);
+    assert.equal(beforeWarehouse.data.collections, null);
+    assert.equal(beforeWarehouse.data.receivables, null);
+    assert.equal((await request('/dashboard/summary', { token: tokens.employee })).status, 403);
+    const dhakaDate = await pool.query("SELECT EXTRACT(DAY FROM NOW() AT TIME ZONE 'Asia/Dhaka')::int AS day");
+    const isFirstDhakaDay = dhakaDate.rows[0].day === 1;
+
+    const customer = await createCustomer(tokens.sales, 'Integration Dashboard Customer', '1000.00');
+    const users = await pool.query(
+      "SELECT id, email FROM users WHERE email IN ('sales_officer@factoryone.com', 'manager@factoryone.com')",
+    );
+    const salesId = users.rows.find((user) => user.email === 'sales_officer@factoryone.com').id;
+    const managerId = users.rows.find((user) => user.email === 'manager@factoryone.com').id;
+    const inserted = await pool.query(
+      `WITH bounds AS (
+         SELECT date_trunc('day', NOW() AT TIME ZONE 'Asia/Dhaka') AT TIME ZONE 'Asia/Dhaka' AS day_start
+       ), orders AS (
+         INSERT INTO sales_orders (customer_id, warehouse_id, status, total_amount, created_by, confirmed_at)
+         SELECT $1, $2, 'confirmed', v.total, v.actor_id, b.day_start + v.offset_value
+         FROM bounds b CROSS JOIN (VALUES
+           ($3::int, 100::numeric, INTERVAL '-1 millisecond'),
+           ($3::int, 200::numeric, INTERVAL '1 millisecond'),
+           ($4::int, 300::numeric, INTERVAL '1 millisecond')
+         ) AS v(actor_id, total, offset_value)
+         RETURNING id, created_by, confirmed_at
+       )
+       INSERT INTO payments (order_id, customer_id, amount, method, received_by, received_at)
+       SELECT o.id, $1, CASE WHEN o.created_by = $3 AND o.confirmed_at < (SELECT day_start FROM bounds) THEN 10 ELSE 20 END,
+              'cash', $3, o.confirmed_at FROM orders o RETURNING order_id`,
+      [customer.id, chattogram.id, salesId, managerId],
+    );
+    assert.equal(inserted.rowCount, 3);
+
+    const afterAdmin = await request('/dashboard/summary', { token: tokens.admin });
+    const afterSales = await request('/dashboard/summary', { token: tokens.sales });
+    const afterManager = await request('/dashboard/summary', { token: tokens.manager });
+    const afterWarehouse = await request('/dashboard/summary', { token: tokens.warehouse });
+    assert.equal(afterAdmin.data.sales.today_orders - beforeAdmin.data.sales.today_orders, 2);
+    assert.equal(afterAdmin.data.sales.month_orders - beforeAdmin.data.sales.month_orders, isFirstDhakaDay ? 2 : 3);
+    assert.equal(afterSales.data.sales.today_orders - beforeSales.data.sales.today_orders, 1);
+    assert.equal(afterSales.data.sales.month_orders - beforeSales.data.sales.month_orders, isFirstDhakaDay ? 1 : 2);
+    assert.equal(afterSales.data.sales.today_total, (Number(beforeSales.data.sales.today_total) + 200).toFixed(2));
+    assert.equal(afterAdmin.data.sales.month_total, (Number(beforeAdmin.data.sales.month_total) + (isFirstDhakaDay ? 500 : 600)).toFixed(2));
+    assert.equal(afterSales.data.collections.today_total, (Number(beforeSales.data.collections.today_total) + 20).toFixed(2));
+    assert.equal(afterSales.data.receivables.total_outstanding, (Number(beforeSales.data.receivables.total_outstanding) + 270).toFixed(2));
+    assert.equal(afterManager.data.sales.month_total, afterAdmin.data.sales.month_total);
+    assert.equal(afterWarehouse.data.inventory.low_stock_items.length <= 10, true);
+    assert.ok(afterAdmin.data.as_of && Number.isFinite(Date.parse(afterAdmin.data.as_of)));
+  });
+
+  await t.test('dashboard summary honors fixed Dhaka day/month boundaries, statuses, and low-stock ranking', async () => {
+    const receivableBaseline = await pool.query(
+      `WITH balances AS (
+         SELECT o.customer_id, o.total_amount - COALESCE(SUM(p.amount), 0) AS outstanding
+         FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id
+         WHERE o.status = 'confirmed' GROUP BY o.id, o.customer_id, o.total_amount
+         HAVING o.total_amount - COALESCE(SUM(p.amount), 0) > 0
+       )
+       SELECT COALESCE(SUM(outstanding), 0)::numeric(14,2)::text AS total,
+              COUNT(DISTINCT customer_id)::int AS customers FROM balances`,
+    );
+    const customer = await createCustomer(tokens.sales, 'Integration Dashboard Boundary Customer', '10000.00');
+    const salesUser = await pool.query("SELECT id FROM users WHERE email = 'sales_officer@factoryone.com'");
+    const created = await pool.query(
+      `INSERT INTO sales_orders (customer_id, warehouse_id, status, total_amount, created_by, created_at, confirmed_at)
+       VALUES
+         ($1, $2, 'confirmed', 100, $3, '2030-06-15T23:30:00+06:00', '2030-06-15T23:30:00+06:00'),
+         ($1, $2, 'confirmed', 200, $3, '2030-06-16T00:30:00+06:00', '2030-06-16T00:30:00+06:00'),
+         ($1, $2, 'confirmed', 300, $3, '2030-06-01T00:10:00+06:00', '2030-06-01T00:10:00+06:00'),
+         ($1, $2, 'confirmed', 400, $3, '2030-05-31T23:50:00+06:00', '2030-05-31T23:50:00+06:00'),
+         ($1, $2, 'cancelled', 500, $3, '2030-06-15T15:00:00+06:00', '2030-06-15T15:00:00+06:00'),
+         ($1, $2, 'draft', 600, $3, '2030-06-15T14:00:00+06:00', '2030-06-15T14:00:00+06:00')
+       RETURNING id, status, total_amount, confirmed_at`, [customer.id, chattogram.id, salesUser.rows[0].id],
+    );
+    const byDate = (timestamp) => created.rows.find((row) => new Date(row.confirmed_at).toISOString() === new Date(timestamp).toISOString());
+    const todayOrder = byDate('2030-06-15T23:30:00+06:00');
+    const tomorrowOrder = byDate('2030-06-16T00:30:00+06:00');
+    const monthStartOrder = byDate('2030-06-01T00:10:00+06:00');
+    const priorMonthOrder = byDate('2030-05-31T23:50:00+06:00');
+    const cancelledOrder = created.rows.find((row) => row.status === 'cancelled');
+    await pool.query(
+      `INSERT INTO payments (order_id, customer_id, amount, method, received_by, received_at)
+       VALUES
+         ($1, $6, 25, 'cash', $7, '2030-06-15T23:40:00+06:00'),
+         ($2, $6, 35, 'cash', $7, '2030-06-16T00:40:00+06:00'),
+         ($3, $6, 45, 'cash', $7, '2030-06-01T00:20:00+06:00'),
+         ($4, $6, 55, 'cash', $7, '2030-05-31T23:55:00+06:00'),
+         ($5, $6, 65, 'cash', $7, '2030-06-15T23:45:00+06:00')`,
+      [todayOrder.id, tomorrowOrder.id, monthStartOrder.id, priorMonthOrder.id, cancelledOrder.id, customer.id, salesUser.rows[0].id],
+    );
+
+    await pool.query(
+      `INSERT INTO products (sku, name, unit_price, reorder_level)
+       SELECT 'DASH-LOW-' || lpad(i::text, 2, '0'), 'Dashboard Low Stock ' || i, 1, 1000
+       FROM generate_series(1, 12) AS i`,
+    );
+    await pool.query(
+      `INSERT INTO warehouse_stock (warehouse_id, product_id, quantity)
+       SELECT $1, id, substring(sku FROM 10)::numeric
+       FROM products WHERE sku LIKE 'DASH-LOW-%'`, [chattogram.id],
+    );
+
+    const dashboardService = require('../../src/services/dashboard.service');
+    const originalSummary = dashboardService.summary;
+    dashboardService.summary = (actor) => originalSummary(actor, new Date('2030-06-15T06:00:00.000Z'));
+    let result;
+    try {
+      result = await request('/dashboard/summary', { token: tokens.admin });
+    } finally {
+      dashboardService.summary = originalSummary;
+    }
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    assert.equal(result.data.as_of, '2030-06-15T06:00:00.000Z');
+    assert.equal(result.data.sales.today_orders, 1);
+    assert.equal(result.data.sales.today_total, '100.00');
+    assert.equal(result.data.sales.month_orders, 3);
+    assert.equal(result.data.sales.month_total, '600.00');
+    assert.equal(result.data.collections.today_total, '25.00');
+    assert.equal(result.data.collections.month_total, '105.00');
+    assert.equal(result.data.receivables.total_outstanding, (Number(receivableBaseline.rows[0].total) + 840).toFixed(2));
+    assert.equal(result.data.receivables.customers_with_dues, receivableBaseline.rows[0].customers + 1);
+    assert.equal(result.data.inventory.low_stock_items.length, 10);
+    const ratios = result.data.inventory.low_stock_items.map((item) => Number(item.quantity) / Number(item.reorder_level));
+    assert.deepEqual(ratios, [...ratios].sort((a, b) => a - b));
+    assert.equal(result.data.inventory.low_stock_items[0].sku, 'DASH-LOW-01');
+  });
+
   let happyCustomer;
   let happyOrder;
 
@@ -320,6 +472,33 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '190.000');
   });
 
+  await t.test('customer totals count confirmed orders only and reconcile with payments', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Customer Totals Customer', '1000000.00');
+    const paidOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const paidConfirmation = await confirm(tokens.sales, paidOrder.id, {
+      initial_payment: { amount: '95000.00', method: 'cash' },
+    });
+    assert.equal(paidConfirmation.status, 200, JSON.stringify(paidConfirmation.payload));
+
+    const unpaidOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, unpaidOrder.id)).status, 200);
+    const draftOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const cancelledOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const cancelled = await request(`/sales-orders/${cancelledOrder.id}/cancel`, {
+      token: tokens.sales, method: 'POST', body: {},
+    });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.payload));
+    assert.equal(cancelled.data.status, 'cancelled');
+
+    const detail = await request(`/customers/${customer.id}`, { token: tokens.sales });
+    assert.equal(detail.status, 200, JSON.stringify(detail.payload));
+    assert.equal(detail.data.total_ordered, '190000.00');
+    assert.equal(detail.data.total_paid, '95000.00');
+    assert.equal(detail.data.outstanding, '95000.00');
+    assert.equal(Number(detail.data.total_ordered) - Number(detail.data.total_paid), Number(detail.data.outstanding));
+    assert.equal(draftOrder.status, 'draft');
+  });
+
   await t.test('insufficient stock returns 409 without changing Dhaka stock', async () => {
     const before = await getStock(tokens.warehouse, dhaka.id, product10.id);
     assert.equal(before, '12.000');
@@ -329,6 +508,87 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(result.status, 409);
     assert.equal(result.data.shortages[0].available, '12.000');
     assert.equal(await getStock(tokens.warehouse, dhaka.id, product10.id), before);
+  });
+
+  await t.test('full initial payment confirms a zero-credit customer order', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Cash Sale Customer', '0.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const result = await confirm(tokens.sales, order.id, { initial_payment: { amount: 95000, method: 'cash' } });
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    assert.equal(result.data.status, 'confirmed');
+    assert.equal(result.data.paid_amount, '95000.00');
+    assert.equal(result.data.outstanding_amount, '0.00');
+    const payments = await request(`/payments?order_id=${order.id}`, { token: tokens.sales });
+    assert.equal(payments.data.items.length, 1);
+    assert.equal(payments.data.items[0].method, 'cash');
+  });
+
+  await t.test('partial initial payment checks credit against the unpaid remainder', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Partial Initial Payment Customer', '50000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const result = await confirm(tokens.sales, order.id, {
+      initial_payment: { amount: 45000, method: 'mobile', reference: 'INITIAL-01' },
+    });
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    assert.equal(result.data.paid_amount, '45000.00');
+    assert.equal(result.data.outstanding_amount, '50000.00');
+  });
+
+  await t.test('confirm accepts payment amount strings and whole JSON numbers', async () => {
+    for (const amount of ['50000.00', 50000]) {
+      const customer = await createCustomer(tokens.sales, `Integration Payment Amount ${String(amount)}`, '45000.00');
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      const result = await confirm(tokens.sales, order.id, { initial_payment: { amount, method: 'cash' } });
+      assert.equal(result.status, 200, JSON.stringify(result.payload));
+      assert.equal(result.data.paid_amount, '50000.00');
+      assert.equal(result.data.outstanding_amount, '45000.00');
+    }
+  });
+
+  await t.test('confirm rejects invalid initial payment amount formats', async () => {
+    for (const amount of [50000.123, '0', -5]) {
+      const customer = await createCustomer(tokens.sales, `Integration Invalid Initial Amount ${String(amount)}`, '1000000.00');
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      const result = await confirm(tokens.sales, order.id, { initial_payment: { amount, method: 'cash' } });
+      assert.equal(result.status, 400, `${String(amount)}: ${JSON.stringify(result.payload)}`);
+      assert.equal(result.payload.success, false);
+      assert.equal(result.payload.message, 'Invalid body');
+      assert.equal(result.payload.data.errors.length, 1);
+      assert.deepEqual(result.payload.data.errors[0].field, 'initial_payment.amount');
+      assert.equal(typeof result.payload.data.errors[0].message, 'string');
+      const detail = await request(`/sales-orders/${order.id}`, { token: tokens.sales });
+      assert.equal(detail.data.status, 'draft');
+      assert.equal(detail.data.paid_amount, '0.00');
+    }
+  });
+
+  await t.test('initial payment above total is rejected without changing stock', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Excess Initial Payment Customer', '100000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const before = await getStock(tokens.warehouse, chattogram.id, product12.id);
+    const result = await confirm(tokens.sales, order.id, { initial_payment: { amount: 95000.01, method: 'bank' } });
+    assert.equal(result.status, 409);
+    assert.match(result.payload.message, /Initial payment exceeds/);
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), before);
+  });
+
+  await t.test('insufficient stock with initial payment creates no payment row', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Initial Payment Shortage Customer', '10000000.00');
+    const order = await createOrder(tokens.sales, customer.id, dhaka.id, product10.id, '20');
+    const result = await confirm(tokens.sales, order.id, { initial_payment: { amount: 100, method: 'cash' } });
+    assert.equal(result.status, 409);
+    assert.ok(result.data.shortages);
+    const payments = await request(`/payments?order_id=${order.id}`, { token: tokens.sales });
+    assert.equal(payments.data.items.length, 0);
+  });
+
+  await t.test('confirm without a body retains normal confirmation behavior', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration No Body Confirm Customer', '1000000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const result = await confirm(tokens.sales, order.id);
+    assert.equal(result.status, 200, JSON.stringify(result.payload));
+    assert.equal(result.data.paid_amount, '0.00');
+    assert.equal(result.data.outstanding_amount, '95000.00');
   });
 
   let concurrencyWarehouseCustomer;
@@ -427,6 +687,26 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(beforeFrom, '240.000');
     assert.equal(beforeTo, '85.000');
 
+    const transferCountsBefore = await pool.query(
+      `SELECT (SELECT COUNT(*)::int FROM stock_transfers) AS transfers,
+              (SELECT COUNT(*)::int FROM stock_transfer_items) AS items`,
+    );
+    const overStockTransfer = await request('/stock-transfers', {
+      token: tokens.warehouse, method: 'POST', body: {
+        from_warehouse_id: chattogram.id, to_warehouse_id: dhaka.id,
+        items: [{ product_id: product12.id, quantity: '241' }],
+      },
+    });
+    assert.equal(overStockTransfer.status, 409, JSON.stringify(overStockTransfer.payload));
+    assert.deepEqual(overStockTransfer.data.shortages, [{
+      product_id: product12.id, product_name: 'TMT Bar 12mm', requested: '241.000', available: '240.000',
+    }]);
+    const transferCountsAfter = await pool.query(
+      `SELECT (SELECT COUNT(*)::int FROM stock_transfers) AS transfers,
+              (SELECT COUNT(*)::int FROM stock_transfer_items) AS items`,
+    );
+    assert.deepEqual(transferCountsAfter.rows[0], transferCountsBefore.rows[0]);
+
     const happy = await createTransfer(tokens.warehouse, chattogram.id, dhaka.id, [
       { product_id: product12.id, quantity: '30' },
     ], 'Integration approval transfer');
@@ -480,17 +760,45 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.ok(rejectedNotifications.data.items.some((item) => item.title === 'Stock transfer rejected'));
 
     const shortageTransfer = await createTransfer(tokens.warehouse, chattogram.id, dhaka.id, [
-      { product_id: product10.id, quantity: '500' },
+      { product_id: product10.id, quantity: '150' },
     ]);
+    const shortageCustomer = await createCustomer(tokens.sales, 'Integration Transfer Approval Shortage Customer', '5000000.00');
+    const stockReducingOrder = await createOrder(tokens.sales, shortageCustomer.id, chattogram.id, product10.id, '50');
+    const reducedStockSale = await confirm(tokens.sales, stockReducingOrder.id);
+    assert.equal(reducedStockSale.status, 200, JSON.stringify(reducedStockSale.payload));
     const stockBeforeShortage = await getStock(tokens.warehouse, chattogram.id, product10.id);
+    assert.equal(stockBeforeShortage, '130.000');
     const shortageDecision = await decide(tokens.manager, shortageTransfer.approval_id, 'approved');
     assert.equal(shortageDecision.status, 409);
     assert.deepEqual(shortageDecision.data.shortages, [{
-      product_id: product10.id, product_name: 'TMT Bar 10mm', requested: '500.000', available: stockBeforeShortage,
+      product_id: product10.id, product_name: 'TMT Bar 10mm', requested: '150.000', available: stockBeforeShortage,
     }]);
     assert.equal(await getStock(tokens.warehouse, chattogram.id, product10.id), stockBeforeShortage);
     const pendingAfterShortage = await request(`/stock-transfers/${shortageTransfer.id}`, { token: tokens.manager });
+    assert.equal(pendingAfterShortage.data.status, 'pending');
     assert.equal(pendingAfterShortage.data.approval.status, 'pending');
+    assert.equal(pendingAfterShortage.data.approval.comment, null);
+    const noShortageMovements = (await getMovements(tokens.warehouse, chattogram.id, product10.id))
+      .filter((movement) => movement.reference_type === 'stock_transfer' && movement.reference_id === shortageTransfer.id);
+    const noDestinationShortageMovements = (await getMovements(tokens.warehouse, dhaka.id, product10.id))
+      .filter((movement) => movement.reference_type === 'stock_transfer' && movement.reference_id === shortageTransfer.id);
+    assert.equal(noShortageMovements.length + noDestinationShortageMovements.length, 0);
+
+    const shortageReject = await decide(tokens.manager, shortageTransfer.approval_id, 'rejected', 'Stock is allocated to a sales order');
+    assert.equal(shortageReject.status, 200, JSON.stringify(shortageReject.payload));
+    assert.equal(shortageReject.data.status, 'rejected');
+    assert.equal(shortageReject.data.comment, 'Stock is allocated to a sales order');
+    const rejectedShortageDetail = await request(`/stock-transfers/${shortageTransfer.id}`, { token: tokens.manager });
+    assert.equal(rejectedShortageDetail.data.status, 'rejected');
+    assert.equal(rejectedShortageDetail.data.approval.status, 'rejected');
+    const requesterNotificationsAfterShortage = await request('/notifications', { token: tokens.warehouse });
+    assert.ok(requesterNotificationsAfterShortage.data.items.some((item) =>
+      item.title === 'Stock transfer rejected' && item.body === 'Stock is allocated to a sales order'));
+    const restoreSoldStock = await request(`/sales-orders/${stockReducingOrder.id}/cancel`, {
+      token: tokens.sales, method: 'POST', body: {},
+    });
+    assert.equal(restoreSoldStock.status, 200, JSON.stringify(restoreSoldStock.payload));
+    assert.equal(await getStock(tokens.warehouse, chattogram.id, product10.id), '180.000');
 
     for (const [body, status] of [
       [{ from_warehouse_id: chattogram.id, to_warehouse_id: chattogram.id, items: [{ product_id: product10.id, quantity: '1' }] }, 400],
@@ -622,5 +930,62 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
       .filter((movement) => movement.reference_type === 'stock_transfer' && movement.reference_id === doubleDecision.id);
     assert.equal(doubleDestinationLedger.length, 1);
     assert.equal(doubleDestinationLedger[0].movement_type, 'transfer_in');
+  });
+
+  await t.test('stock adjustment rejects negative balance and writes adjustment ledger', async () => {
+    const before = await getStock(tokens.warehouse, dhaka.id, product10.id);
+    const rejected = await request('/stock/adjustments', {
+      token: tokens.warehouse, method: 'POST',
+      body: { warehouse_id: dhaka.id, product_id: product10.id, quantity_change: '-999.000', reason: 'Count correction' },
+    });
+    assert.equal(rejected.status, 409);
+    assert.equal(await getStock(tokens.warehouse, dhaka.id, product10.id), before);
+
+    const adjusted = await request('/stock/adjustments', {
+      token: tokens.warehouse, method: 'POST',
+      body: { warehouse_id: dhaka.id, product_id: product10.id, quantity_change: '1.125', reason: 'Cycle count correction' },
+    });
+    assert.equal(adjusted.status, 201, JSON.stringify(adjusted.payload));
+    assert.equal(adjusted.data.balance, (Number(before) + 1.125).toFixed(3));
+    assert.equal(adjusted.data.movement.movement_type, 'adjustment');
+    assert.equal(adjusted.data.movement.reference_type, 'adjustment');
+    assert.equal(adjusted.data.movement.note, 'Cycle count correction');
+    const ledger = (await getMovements(tokens.warehouse, dhaka.id, product10.id))
+      .filter((movement) => movement.id === String(adjusted.data.movement.id));
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].quantity_change, '1.125');
+  });
+
+  await t.test('real HTTP sales payment, dashboard, and warehouse adjustment smoke flow', async () => {
+    const salesToken = await login('sales_officer@factoryone.com', 'sales_officer');
+    const customer = await createCustomer(salesToken, 'Integration HTTP Smoke Customer', '0.00');
+    const beforeDashboard = await request('/dashboard/summary', { token: salesToken });
+    const order = await createOrder(salesToken, customer.id, chattogram.id, product12.id, '1');
+    const confirmation = await request(`/sales-orders/${order.id}/confirm`, {
+      token: salesToken, method: 'POST', body: { initial_payment: { amount: '95000.00', method: 'cash', reference: 'HTTP-SMOKE' } },
+    });
+    assert.equal(confirmation.status, 200, JSON.stringify(confirmation.payload));
+    assert.equal(confirmation.data.paid_amount, '95000.00');
+    assert.equal(confirmation.data.outstanding_amount, '0.00');
+
+    const detail = await request(`/sales-orders/${order.id}`, { token: salesToken });
+    assert.equal(detail.status, 200, JSON.stringify(detail.payload));
+    assert.equal(detail.data.paid_amount, '95000.00');
+    assert.equal(detail.data.outstanding_amount, '0.00');
+
+    const afterDashboard = await request('/dashboard/summary', { token: salesToken });
+    assert.equal(afterDashboard.status, 200, JSON.stringify(afterDashboard.payload));
+    assert.equal(afterDashboard.data.sales.today_total, (Number(beforeDashboard.data.sales.today_total) + 95000).toFixed(2));
+    assert.equal(afterDashboard.data.collections.today_total, (Number(beforeDashboard.data.collections.today_total) + 95000).toFixed(2));
+
+    const warehouseToken = await login('warehouse_officer@factoryone.com', 'warehouse_officer');
+    const adjustment = await request('/stock/adjustments', {
+      token: warehouseToken, method: 'POST',
+      body: { warehouse_id: dhaka.id, product_id: product10.id, quantity_change: '0.125', reason: 'HTTP smoke adjustment' },
+    });
+    assert.equal(adjustment.status, 201, JSON.stringify(adjustment.payload));
+    const movements = await request(`/stock/movements?warehouse_id=${dhaka.id}&product_id=${product10.id}`, { token: warehouseToken });
+    assert.equal(movements.status, 200, JSON.stringify(movements.payload));
+    assert.ok(movements.data.items.some((movement) => movement.id === String(adjustment.data.movement.id)));
   });
 });

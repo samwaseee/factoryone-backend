@@ -10,6 +10,17 @@ const controller = require('../controllers/salesOrder.controller');
 const router = express.Router();
 const idSchema = z.object({ id: z.coerce.number().int().positive() });
 const quantity = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/).refine((v) => !/^0+(\.0+)?$/.test(v), 'quantity must be positive');
+const initialPaymentSchema = z.object({
+  amount: z.union([
+    z.string().regex(/^\d{1,12}(\.\d{1,2})?$/).refine((value) => Number(value) > 0, 'amount must be greater than zero'),
+    z.number().finite().positive().max(999999999999.99)
+      .refine((value) => Number(value.toFixed(2)) === value, 'amount must have at most two decimal places')
+      .transform((value) => value.toFixed(2)),
+  ]),
+  method: z.enum(['cash', 'bank', 'mobile']),
+  reference: z.string().trim().max(100).optional(),
+});
+const confirmSchema = z.preprocess((body) => body ?? {}, z.object({ initial_payment: initialPaymentSchema.optional() }));
 const createSchema = z.object({
   customer_id: z.coerce.number().int().positive(), warehouse_id: z.coerce.number().int().positive(),
   items: z.array(z.object({ product_id: z.coerce.number().int().positive(), quantity })).min(1).max(100)
@@ -86,13 +97,18 @@ router.get('/:id', authenticate, authorize('sales_officer', 'manager', 'admin'),
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
+ *     requestBody:
+ *       required: false
+ *       content:
+ *         application/json:
+ *           schema: { type: object, properties: { initial_payment: { type: object, required: [amount, method], properties: { amount: { oneOf: [{ type: string, pattern: '^\\d{1,12}(\\.\\d{1,2})?$' }, { type: number, exclusiveMinimum: 0, maximum: 999999999999.99 }] }, method: { type: string, enum: [cash, bank, mobile] }, reference: { type: string } } } } }
  *     responses:
- *       200: { description: Sales order confirmed }
+ *       200: { description: Sales order confirmed with paid and outstanding totals }
  *       403: { description: Forbidden }
  *       404: { description: Sales order not found }
- *       409: { description: Insufficient stock or credit }
+ *       409: { description: Insufficient stock, credit limit, initial payment exceeds order total, or non-draft order }
  */
-router.post('/:id/confirm', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, asyncHandler(controller.confirm));
+router.post('/:id/confirm', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(confirmSchema), asyncHandler(controller.confirm));
 
 /** @swagger
  * /api/v1/sales-orders/{id}/cancel:

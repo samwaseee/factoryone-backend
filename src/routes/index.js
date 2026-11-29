@@ -9,11 +9,13 @@ const stockRoutes = require('./stock.routes');
 const stockTransferRoutes = require('./stockTransfer.routes');
 const salesOrderRoutes = require('./salesOrder.routes');
 const paymentRoutes = require('./payment.routes');
+const dashboardRoutes = require('./dashboard.routes');
 
 const router = express.Router();
 
 router.use('/auth', authRoutes);
 router.use('/health', healthRoutes);
+router.use('/dashboard', dashboardRoutes);
 router.use('/leave', leaveRoutes);
 router.use('/approvals', approvalRoutes);
 router.use('/notifications', notificationRoutes);

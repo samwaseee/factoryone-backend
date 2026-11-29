@@ -23,7 +23,7 @@ async function getCustomer(id) {
        GROUP BY o.id, o.customer_id, o.status, o.total_amount
      ), customer_totals AS (
        SELECT customer_id,
-         SUM(CASE WHEN status <> 'cancelled' THEN total_amount ELSE 0 END) AS total_ordered,
+         SUM(CASE WHEN status = 'confirmed' THEN total_amount ELSE 0 END) AS total_ordered,
          SUM(paid) AS total_paid,
          SUM(CASE WHEN status = 'confirmed' THEN total_amount - paid ELSE 0 END) AS outstanding
        FROM order_balances GROUP BY customer_id

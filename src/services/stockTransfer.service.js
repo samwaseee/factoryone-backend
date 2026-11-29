@@ -19,6 +19,28 @@ async function create(input, requesterId) {
     if (products.rows.some((product) => !product.is_active)) {
       throw approval.httpError('All products must be active', 409);
     }
+    const stock = await client.query(
+      `SELECT product_id, quantity::numeric(14,3)::text AS quantity
+       FROM warehouse_stock
+       WHERE warehouse_id = $1 AND product_id = ANY($2::int[])
+       ORDER BY product_id FOR UPDATE`,
+      [input.from_warehouse_id, productIds],
+    );
+    const shortages = await client.query(
+      `SELECT requested_items.product_id, p.name AS product_name,
+              requested_items.quantity::numeric(14,3)::text AS requested,
+              COALESCE(ws.quantity, 0)::numeric(14,3)::text AS available
+       FROM UNNEST($2::int[], $3::numeric[]) AS requested_items(product_id, quantity)
+       JOIN products p ON p.id = requested_items.product_id
+       LEFT JOIN warehouse_stock ws
+         ON ws.warehouse_id = $1 AND ws.product_id = requested_items.product_id
+       WHERE requested_items.quantity > COALESCE(ws.quantity, 0)
+       ORDER BY requested_items.product_id`,
+      [input.from_warehouse_id, productIds, input.items.map((item) => item.quantity)],
+    );
+    if (shortages.rowCount) {
+      throw approval.httpError('Insufficient stock for stock transfer', 409, { shortages: shortages.rows });
+    }
     const inserted = await client.query(
       `INSERT INTO stock_transfers (from_warehouse_id, to_warehouse_id, note, requested_by)
        VALUES ($1, $2, $3, $4) RETURNING *`,
