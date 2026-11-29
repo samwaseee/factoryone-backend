@@ -6,6 +6,7 @@ const approvalRoutes = require('./approval.routes');
 const notificationRoutes = require('./notification.routes');
 const masterDataRoutes = require('./masterData.routes');
 const stockRoutes = require('./stock.routes');
+const stockTransferRoutes = require('./stockTransfer.routes');
 const salesOrderRoutes = require('./salesOrder.routes');
 const paymentRoutes = require('./payment.routes');
 
@@ -18,6 +19,7 @@ router.use('/approvals', approvalRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/', masterDataRoutes);
 router.use('/stock', stockRoutes);
+router.use('/stock-transfers', stockTransferRoutes);
 router.use('/sales-orders', salesOrderRoutes);
 router.use('/', paymentRoutes);
 

@@ -17,4 +17,13 @@ async function describe(client, referenceId) {
   return leave ? `${leave.type} leave, ${leave.from_date} to ${leave.to_date}${leave.reason ? `: ${leave.reason}` : ''}` : 'Leave request';
 }
 
-module.exports = { onApproved, onRejected, describe };
+module.exports = {
+  onApproved,
+  onRejected,
+  describe,
+  notificationTitles: {
+    requested: 'Leave request approval requested',
+    approved: 'Leave request approved',
+    rejected: 'Leave request rejected',
+  },
+};

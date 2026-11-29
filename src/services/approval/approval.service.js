@@ -1,10 +1,9 @@
 const { pool } = require('../../db/pool');
+const ApiError = require('../../utils/apiError');
 const handlers = require('./handlers');
 
-function httpError(message, status) {
-  const error = new Error(message);
-  error.status = status;
-  return error;
+function httpError(message, status, details) {
+  return new ApiError(message, status, details);
 }
 
 async function withTransaction(work) {
@@ -22,14 +21,8 @@ async function withTransaction(work) {
   }
 }
 
-async function resolveApprover(client, requesterId) {
-  const requesterResult = await client.query(
-    'SELECT id, role, manager_id FROM users WHERE id = $1 AND is_active = TRUE',
-    [requesterId],
-  );
-  const requester = requesterResult.rows[0];
-  if (!requester) throw httpError('Requester not found', 404);
-
+async function resolveDefaultApprover(client, requester) {
+  const requesterId = requester.id;
   let candidateId = requester.manager_id;
   if (requester.role === 'hr_officer') {
     const admin = await client.query("SELECT id FROM users WHERE role = 'admin' AND is_active = TRUE AND id <> $1 ORDER BY id LIMIT 1", [requesterId]);
@@ -45,6 +38,10 @@ async function resolveApprover(client, requesterId) {
       candidateId = hr.rows[0]?.id;
     }
   }
+  if (candidateId == null) {
+    const admin = await client.query("SELECT id FROM users WHERE role = 'admin' AND is_active = TRUE AND id <> $1 ORDER BY id LIMIT 1", [requesterId]);
+    candidateId = admin.rows[0]?.id;
+  }
   if (!candidateId || Number(candidateId) === Number(requesterId)) throw httpError('No eligible approver is available', 409);
   return candidateId;
 }
@@ -52,7 +49,16 @@ async function resolveApprover(client, requesterId) {
 async function submit({ type, referenceId, requesterId, client: transactionClient }) {
   if (!handlers[type]) throw httpError('Unsupported approval type', 400);
   const work = async (client) => {
-    const approverId = await resolveApprover(client, requesterId);
+    const requesterResult = await client.query(
+      'SELECT id, role, manager_id FROM users WHERE id = $1 AND is_active = TRUE',
+      [requesterId],
+    );
+    const requester = requesterResult.rows[0];
+    if (!requester) throw httpError('Requester not found', 404);
+    const handler = handlers[type];
+    const approverId = handler.resolveApprover
+      ? await handler.resolveApprover({ client, requester })
+      : await resolveDefaultApprover(client, requester);
     const inserted = await client.query(
       `INSERT INTO approval_requests (type, reference_id, requester_id, approver_id, status)
        VALUES ($1, $2, $3, $4, 'pending') RETURNING *`,
@@ -65,7 +71,10 @@ async function submit({ type, referenceId, requesterId, client: transactionClien
        VALUES ($1, 'approval', $2, 'submitted', NULL, 'pending', $3)`,
       [requesterId, approval.id, JSON.stringify({ type, reference_id: referenceId })],
     );
-    await client.query('INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)', [approverId, 'Approval requested', `A ${type} request requires your decision.`]);
+    const title = handler.notificationTitles?.requested ?? 'Approval requested';
+    const noun = handler.notificationNoun ?? type.replaceAll('_', ' ');
+    const body = `A ${noun} request requires your decision.`;
+    await client.query('INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)', [approverId, title, body]);
     return approval;
   };
   return transactionClient ? work(transactionClient) : withTransaction(work);
@@ -78,6 +87,7 @@ async function decide({ approvalId, actor, decision, comment }) {
     const found = await client.query('SELECT * FROM approval_requests WHERE id = $1 FOR UPDATE', [approvalId]);
     const approval = found.rows[0];
     if (!approval) throw httpError('Approval not found', 404);
+    if (Number(approval.requester_id) === Number(actor.id)) throw httpError('You cannot decide your own request', 409);
     if (Number(approval.approver_id) !== Number(actor.id) && actor.role !== 'admin') throw httpError('Forbidden', 403);
     if (approval.status !== 'pending') throw httpError('Approval is no longer pending', 409);
     const handler = handlers[approval.type];
@@ -88,15 +98,18 @@ async function decide({ approvalId, actor, decision, comment }) {
       [decision, comment?.trim() || null, approvalId],
     );
     if (!update.rowCount) throw httpError('Approval is no longer pending', 409);
-    if (decision === 'approved') await handler.onApproved(client, approval.reference_id);
-    else await handler.onRejected(client, approval.reference_id);
+    if (decision === 'approved') await handler.onApproved(client, approval.reference_id, { approval, actor });
+    else await handler.onRejected(client, approval.reference_id, { approval, actor });
     await client.query('INSERT INTO approval_history (approval_id, actor_id, action, comment) VALUES ($1, $2, $3, $4)', [approvalId, actor.id, decision, comment?.trim() || null]);
     await client.query(
       `INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, old_status, new_status, metadata)
        VALUES ($1, 'approval', $2, 'decided', $3, $4, $5)`,
       [actor.id, approvalId, oldStatus, decision, JSON.stringify({ comment: comment?.trim() || null, type: approval.type, reference_id: approval.reference_id })],
     );
-    await client.query('INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)', [approval.requester_id, `Request ${decision}`, comment?.trim() || `Your ${approval.type} request was ${decision}.`]);
+    const title = handler.notificationTitles?.[decision] ?? `Request ${decision}`;
+    const noun = handler.notificationNoun ?? approval.type.replaceAll('_', ' ');
+    const body = comment?.trim() || `Your ${noun} request was ${decision}.`;
+    await client.query('INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)', [approval.requester_id, title, body]);
     return update.rows[0];
   });
 }

@@ -279,6 +279,77 @@ Response:
 {"success":true,"data":{"balance":"241.125","movement":{"id":"11","warehouse_id":1,"product_id":2,"movement_type":"stock_in","quantity_change":"1.125","balance_after":"241.125","reference_type":null,"reference_id":null,"note":"API documentation example receipt","created_by":4,"created_at":"2026-11-28T05:30:47.749Z"}},"message":"Stock received successfully"}
 ```
 
+## Stock transfers
+
+`warehouse_officer` and `admin` can submit transfers. Submissions create a pending approval request and notify an active manager with the fewest pending approvals; an active admin is selected if no manager is available. Warehouse officers can list and view only their own transfers; managers and admins can view all. Inventory is not reserved when a transfer is submitted. Stock is checked when the assigned approver approves it.
+
+### `POST /stock-transfers`
+
+- **Body:** `from_warehouse_id` and `to_warehouse_id` positive integers, which must differ; `items` is a non-empty array of unique `{ product_id, quantity }` entries; `quantity` is a positive decimal string with up to three fractional digits; optional `note` string.
+- **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive warehouse or product).
+
+Request:
+
+```json
+{"from_warehouse_id":1,"to_warehouse_id":2,"items":[{"product_id":2,"quantity":"30"}],"note":"Integration approval transfer"}
+```
+
+Captured response:
+
+```json
+{"success":true,"data":{"id":1,"transfer_no":"TR-000001","from_warehouse_id":1,"to_warehouse_id":2,"status":"pending","note":"Integration approval transfer","requested_by":4,"created_at":"2026-11-28T13:31:13.163Z","decided_at":null,"approval_id":2},"message":"Stock transfer submitted successfully"}
+```
+
+### `GET /stock-transfers`
+
+- **Roles:** `warehouse_officer`, `manager`, `admin`. Warehouse officers see their own records only; managers and admins see all.
+- **Query:** optional `status` (`pending`, `approved`, `rejected`, `cancelled`), `page`, and `limit`.
+- **Success:** `200`; errors: `400`, `401`, `403`.
+
+Captured response:
+
+```json
+{"success":true,"data":{"items":[{"id":3,"transfer_no":"TR-000003","from_warehouse_id":1,"to_warehouse_id":2,"status":"pending","note":null,"requested_by":4,"created_at":"2026-11-28T13:31:17.842Z","decided_at":null,"from_warehouse_name":"Chattogram Main Warehouse","to_warehouse_name":"Dhaka Depot","requester_name":"Demo Warehouse Officer","item_count":1},{"id":2,"transfer_no":"TR-000002","from_warehouse_id":1,"to_warehouse_id":2,"status":"rejected","note":null,"requested_by":4,"created_at":"2026-11-28T13:31:16.145Z","decided_at":"2026-11-28T13:31:16.938Z","from_warehouse_name":"Chattogram Main Warehouse","to_warehouse_name":"Dhaka Depot","requester_name":"Demo Warehouse Officer","item_count":1},{"id":1,"transfer_no":"TR-000001","from_warehouse_id":1,"to_warehouse_id":2,"status":"approved","note":"Integration approval transfer","requested_by":4,"created_at":"2026-11-28T13:31:13.163Z","decided_at":"2026-11-28T13:31:14.444Z","from_warehouse_name":"Chattogram Main Warehouse","to_warehouse_name":"Dhaka Depot","requester_name":"Demo Warehouse Officer","item_count":1}],"page":1,"limit":20,"total":3},"message":"Stock transfers retrieved successfully"}
+```
+
+### `GET /stock-transfers/:id`
+
+- **Roles:** `warehouse_officer`, `manager`, `admin`; warehouse officers can view only their own transfers.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`.
+- The response includes transfer items with product name, SKU, and unit, plus the approval ID, approver, status, comment, decision time, and history.
+
+Captured response:
+
+```json
+{"success":true,"data":{"id":1,"transfer_no":"TR-000001","from_warehouse_id":1,"to_warehouse_id":2,"status":"pending","note":"Integration approval transfer","requested_by":4,"created_at":"2026-11-28T13:31:13.163Z","decided_at":null,"from_warehouse_name":"Chattogram Main Warehouse","to_warehouse_name":"Dhaka Depot","requester_name":"Demo Warehouse Officer","approval_id":2,"approval_status":"pending","approval_comment":null,"approval_decided_at":null,"approver_name":"Demo Manager","items":[{"product_id":2,"product_name":"TMT Bar 12mm","sku":"TMT-12","unit":"tonne","quantity":"30.000"}],"approval":{"id":2,"approver_name":"Demo Manager","status":"pending","comment":null,"decided_at":null,"history":[{"id":3,"actor_id":4,"actor_name":"Demo Warehouse Officer","action":"submitted","comment":null,"created_at":"2026-11-28T13:31:13.163Z"}]}},"message":"Stock transfer retrieved successfully"}
+```
+
+### `POST /stock-transfers/:id/cancel`
+
+- **Roles:** Authenticated requester only; the transfer and linked approval must both be pending.
+- **Body:** Empty.
+- **Success:** `200`; errors: `401`, `403`, `404`, `409`.
+
+Captured response:
+
+```json
+{"success":true,"data":{"id":6,"transfer_no":"TR-000006","from_warehouse_id":1,"to_warehouse_id":2,"status":"cancelled","note":null,"requested_by":4,"created_at":"2026-11-28T13:31:22.960Z","decided_at":"2026-11-28T13:31:23.700Z"},"message":"Stock transfer cancelled successfully"}
+```
+
+Approvers decide through `POST /approvals/:id/decision`. For example, the captured approval decision was:
+
+```json
+{"success":true,"data":{"id":2,"type":"stock_transfer","reference_id":1,"requester_id":4,"approver_id":1,"status":"approved","comment":null,"created_at":"2026-11-28T13:31:13.163Z","decided_at":"2026-11-28T13:31:14.444Z"},"message":"Request approved successfully"}
+```
+
+An insufficient-stock response is `409`; it contains a `data.shortages` array and leaves the transfer and approval pending. A captured shortage response was:
+
+```json
+{"success":false,"data":{"shortages":[{"product_id":1,"product_name":"TMT Bar 10mm","requested":"500.000","available":"180.000"}]},"message":"Insufficient stock for stock transfer"}
+```
+
+The balance updates, transfer ledger movements, approval decision, and notifications commit together.
+
 ## Sales orders
 
 `sales_officer`, `manager`, and `admin` can create, read, confirm, and cancel orders. A sales officer can see only orders they created; managers/admins can read all, or use `mine=true`. Item prices are read from products when the draft is created. Quantities and money are decimal strings.
@@ -394,7 +465,23 @@ All notification routes require authentication and operate only on the caller's 
 - **Success:** `200`; errors: `400`, `401`.
 
 ```json
-{"success":true,"data":{"items":[{"id":3,"title":"Approval requested","body":"A leave request requires your decision.","is_read":false,"created_at":"2026-11-28T05:30:54.259Z"},{"id":1,"title":"Approval requested","body":"A leave request requires your decision.","is_read":false,"created_at":"2026-11-28T05:30:52.610Z"}],"page":1,"limit":20,"total":2},"message":"Notifications retrieved successfully"}
+{"success":true,"data":{"items":[{"id":2,"title":"Leave request approved","body":"Your leave request was approved.","is_read":false,"created_at":"2026-11-28T13:30:58.804Z"}],"page":1,"limit":20,"total":1},"message":"Notifications retrieved successfully"}
+```
+
+Approval notification titles identify the request type. Captured examples include `Leave request approval requested`, `Leave request approved`, `Stock transfer approval requested`, and `Stock transfer approved`; a rejected transfer uses `Stock transfer rejected`.
+
+Captured approval notification items:
+
+```json
+{"id":1,"title":"Leave request approval requested","body":"A leave request requires your decision.","is_read":false,"created_at":"2026-11-28T13:30:57.524Z"}
+```
+
+```json
+{"id":3,"title":"Stock transfer approval requested","body":"A stock transfer request requires your decision.","is_read":false,"created_at":"2026-11-28T13:31:13.163Z"}
+```
+
+```json
+{"id":4,"title":"Stock transfer approved","body":"Your stock transfer request was approved.","is_read":false,"created_at":"2026-11-28T13:31:14.444Z"}
 ```
 
 ### `GET /notifications/unread-count`
@@ -413,7 +500,7 @@ All notification routes require authentication and operate only on the caller's 
 - **Success:** `200`; errors: `400`, `401`, `403` (notification belongs to another user), `404`.
 
 ```json
-{"success":true,"data":{"id":3,"title":"Approval requested","body":"A leave request requires your decision.","is_read":true,"created_at":"2026-11-28T05:30:54.259Z"},"message":"Notification marked as read"}
+{"success":true,"data":{"id":2,"title":"Leave request approved","body":"Your leave request was approved.","is_read":true,"created_at":"2026-11-28T13:30:58.804Z"},"message":"Notification marked as read"}
 ```
 
 ### `POST /notifications/read-all`
@@ -461,7 +548,7 @@ Approval lists are scoped to the authenticated user. Any authenticated user can 
 
 - **Path:** `id` positive integer.
 - **Body:** `decision` required enum `approved` or `rejected`; optional `comment` string up to 2000 characters. Rejecting requires a non-empty comment.
-- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409`.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (already decided, self-decision, or insufficient stock for an approved transfer; an insufficient-stock decision remains pending).
 
 Request:
 

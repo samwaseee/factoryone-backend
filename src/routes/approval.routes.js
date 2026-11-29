@@ -82,7 +82,7 @@ router.get('/:id', authenticate, validateId, asyncHandler(controller.getDetail))
  *       400: { description: Invalid decision }
  *       403: { description: Not authorized to decide }
  *       404: { description: Approval not found }
- *       409: { description: Approval already decided }
+ *       409: { description: "Approval already decided, requester attempting self-approval, or transfer has insufficient stock" }
  */
 router.post('/:id/decision', authenticate, validateId, validateDecision, asyncHandler(controller.decide));
 module.exports = router;
