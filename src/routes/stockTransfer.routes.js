@@ -3,7 +3,7 @@ const { z } = require('zod');
 const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
 const asyncHandler = require('../utils/asyncHandler');
-const { parsePagination } = require('../utils/pagination');
+const { paginationSchema, parsePagination } = require('../utils/pagination');
 const controller = require('../controllers/stockTransfer.controller');
 
 const router = express.Router();
@@ -15,9 +15,7 @@ const createSchema = z.object({
     .refine((items) => new Set(items.map((item) => item.product_id)).size === items.length, 'products must be unique'),
   note: z.string().trim().max(2000).optional(),
 });
-const querySchema = z.object({
-  page: z.coerce.number().int().positive().optional().default(1),
-  limit: z.coerce.number().int().optional().default(20),
+const querySchema = paginationSchema.extend({
   status: z.enum(['pending', 'approved', 'rejected', 'cancelled']).optional(),
 });
 const idSchema = z.object({ id: z.coerce.number().int().positive() });

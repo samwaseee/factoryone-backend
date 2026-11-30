@@ -3,18 +3,15 @@ const { z } = require('zod');
 const authenticate = require('../middleware/authenticate');
 const asyncHandler = require('../utils/asyncHandler');
 const controller = require('../controllers/notification.controller');
+const { paginationSchema } = require('../utils/pagination');
 const router = express.Router();
-const querySchema = z.object({
-  page: z.coerce.number().int().positive().optional().default(1),
-  limit: z.coerce.number().int().optional().default(20),
-});
+const querySchema = paginationSchema;
 const idSchema = z.coerce.number().int().positive();
 function validateQuery(req, res, next) {
   const parsed = querySchema.safeParse(req.query);
   if (!parsed.success) return next(Object.assign(new Error('Invalid pagination parameters'), { status: 400 }));
   req.pagination = {
-    page: parsed.data.page,
-    limit: Math.min(100, Math.max(1, parsed.data.limit)),
+    ...parsed.data,
   };
   next();
 }

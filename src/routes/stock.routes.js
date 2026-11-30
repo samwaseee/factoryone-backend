@@ -4,12 +4,12 @@ const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
 const asyncHandler = require('../utils/asyncHandler');
 const validate = require('../utils/validate');
-const { parsePagination } = require('../utils/pagination');
+const { paginationSchema, parsePagination } = require('../utils/pagination');
 const controller = require('../controllers/stock.controller');
 
 const router = express.Router();
 const idParam = z.coerce.number().int().positive().optional();
-const stockQuery = z.object({ page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20), warehouse_id: idParam, product_id: idParam });
+const stockQuery = paginationSchema.extend({ warehouse_id: idParam, product_id: idParam });
 const availabilityQuery = stockQuery.extend({ search: z.string().trim().max(150).optional() });
 const quantity = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/).refine((v) => !/^0+(\.0+)?$/.test(v), 'quantity must be greater than zero');
 const stockInSchema = z.object({ warehouse_id: z.coerce.number().int().positive(), product_id: z.coerce.number().int().positive(), quantity, note: z.string().trim().max(2000).optional() });

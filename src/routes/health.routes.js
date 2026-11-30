@@ -8,13 +8,11 @@ const router = express.Router();
  * @swagger
  * /api/v1/health:
  *   get:
- *     summary: Check API and database health
+ *     summary: Check API liveness
  *     tags: [Health]
  *     responses:
  *       200:
- *         description: API and database are healthy
- *       503:
- *         description: Database is unavailable
+ *         description: API process is responding; this endpoint does not query the database
  */
 router.get('/', asyncHandler(getHealth));
 

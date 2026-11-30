@@ -2,7 +2,7 @@ const { z } = require('zod');
 
 const paginationSchema = z.object({
   page: z.coerce.number().int().positive().optional().default(1),
-  limit: z.coerce.number().int().optional().default(20),
+  limit: z.coerce.number().int().positive().optional().default(20).transform((limit) => Math.min(100, limit)),
 });
 
 function parsePagination(query) {
@@ -12,7 +12,7 @@ function parsePagination(query) {
     error.status = 400;
     throw error;
   }
-  return { page: parsed.data.page, limit: Math.min(100, Math.max(1, parsed.data.limit)) };
+  return parsed.data;
 }
 
 function validatePagination(req, res, next) {
