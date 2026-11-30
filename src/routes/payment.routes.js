@@ -12,6 +12,12 @@ const idSchema = z.object({ id: z.coerce.number().int().positive() });
 const amountSchema = z.string().regex(/^\d{1,12}(\.\d{1,2})?$/)
   .refine((value) => !/^0+(\.0+)?$/.test(value), 'amount must be greater than zero');
 const createSchema = z.object({ amount: amountSchema, method: z.enum(['cash', 'bank', 'mobile']).default('cash'), reference: z.string().trim().max(100).optional() });
+const receiptSchema = z.object({
+  amount: amountSchema,
+  method: z.enum(['cash', 'bank', 'mobile']),
+  reference: z.string().trim().max(100).optional(),
+  note: z.string().trim().max(500).optional(),
+});
 const listSchema = paginationSchema.extend({
   customer_id: z.coerce.number().int().positive().optional(), order_id: z.coerce.number().int().positive().optional(),
   from: z.iso.date().optional(), to: z.iso.date().optional(),
@@ -59,6 +65,50 @@ function validateLedgerQuery(req, res, next) {
  *       409: { description: Payment exceeds outstanding amount }
  */
 router.post('/sales-orders/:id/payments', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(createSchema), asyncHandler(controller.create));
+
+/** @swagger
+ * /api/v1/customers/{id}/open-orders:
+ *   get:
+ *     summary: List the caller-visible confirmed orders with an outstanding balance
+ *     tags: [Payments]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: integer, minimum: 1 } }]
+ *     responses:
+ *       200: { description: Open orders retrieved with total outstanding }
+ *       401: { description: Authentication required }
+ *       403: { description: Forbidden }
+ *       404: { description: Customer not found }
+ */
+router.get('/customers/:id/open-orders', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, asyncHandler(controller.openOrders));
+
+/** @swagger
+ * /api/v1/customers/{id}/receipts:
+ *   post:
+ *     summary: Record a customer receipt and allocate it oldest-first across open orders
+ *     tags: [Payments]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: integer, minimum: 1 } }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [amount, method]
+ *             properties:
+ *               amount: { type: string, pattern: '^\\d{1,12}(\\.\\d{1,2})?$' }
+ *               method: { type: string, enum: [cash, bank, mobile] }
+ *               reference: { type: string, maxLength: 100 }
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       201: { description: Receipt recorded and allocated }
+ *       400: { description: Invalid receipt body }
+ *       401: { description: Authentication required }
+ *       403: { description: Forbidden }
+ *       404: { description: Customer not found }
+ *       409: { description: Receipt exceeds open balance; data includes open_balance and requested }
+ */
+router.post('/customers/:id/receipts', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(receiptSchema), asyncHandler(controller.createReceipt));
 
 /** @swagger
  * /api/v1/payments:

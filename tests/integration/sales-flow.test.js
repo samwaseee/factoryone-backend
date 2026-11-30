@@ -139,6 +139,9 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   async function confirm(token, orderId, body) {
     return request(`/sales-orders/${orderId}/confirm`, { token, method: 'POST', ...(body === undefined ? {} : { body }) });
   }
+  async function createReceipt(token, customerId, body) {
+    return request(`/customers/${customerId}/receipts`, { token, method: 'POST', body });
+  }
 
   const tokens = {
     sales: await login('sales_officer@factoryone.com', 'sales_officer'),
@@ -497,6 +500,153 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(detail.data.outstanding, '95000.00');
     assert.equal(Number(detail.data.total_ordered) - Number(detail.data.total_paid), Number(detail.data.outstanding));
     assert.equal(draftOrder.status, 'draft');
+  });
+
+  await t.test('customer receipt allocates oldest-first and exact settlement clears open balances', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Allocation Customer', '1000000.00');
+    const orders = [];
+    for (let index = 0; index < 3; index += 1) {
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+      orders.push(order);
+    }
+
+    const before = await request(`/customers/${customer.id}/open-orders`, { token: tokens.sales });
+    assert.equal(before.status, 200, JSON.stringify(before.payload));
+    assert.deepEqual(before.data.items.map((item) => item.id), orders.map((order) => order.id));
+    assert.equal(before.data.total_outstanding, '285000.00');
+
+    const partial = await createReceipt(tokens.sales, customer.id, { amount: '142500.00', method: 'bank', reference: 'ALLOC-PARTIAL' });
+    assert.equal(partial.status, 201, JSON.stringify(partial.payload));
+    assert.deepEqual(partial.data.allocations.map(({ order_id, applied }) => [order_id, applied]), [
+      [orders[0].id, '95000.00'], [orders[1].id, '47500.00'],
+    ]);
+    assert.equal(partial.data.customer_outstanding_after, '142500.00');
+    const receiptPayments = await pool.query(
+      `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount), 0)::numeric(14,2)::text AS amount
+       FROM payments WHERE receipt_id = $1`, [partial.data.receipt.id],
+    );
+    assert.equal(receiptPayments.rows[0].count, 2);
+    assert.equal(receiptPayments.rows[0].amount, partial.data.receipt.amount);
+
+    const paymentList = await request(`/payments?order_id=${orders[0].id}`, { token: tokens.sales });
+    assert.equal(paymentList.data.items[0].receipt_no, partial.data.receipt.receipt_no);
+    const ledger = await request(`/customers/${customer.id}/ledger`, { token: tokens.sales });
+    assert.ok(ledger.data.items.some((item) => item.event_type === 'payment' && item.receipt_no === partial.data.receipt.receipt_no));
+
+    const settled = await createReceipt(tokens.sales, customer.id, { amount: '142500.00', method: 'cash' });
+    assert.equal(settled.status, 201, JSON.stringify(settled.payload));
+    assert.equal(settled.data.customer_outstanding_after, '0.00');
+    assert.deepEqual(settled.data.allocations.map(({ order_id, applied }) => [order_id, applied]), [
+      [orders[1].id, '47500.00'], [orders[2].id, '95000.00'],
+    ]);
+    const after = await request(`/customers/${customer.id}/open-orders`, { token: tokens.sales });
+    assert.deepEqual(after.data, { items: [], total_outstanding: '0.00' });
+  });
+
+  await t.test('open orders exclude draft and cancelled orders', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Order Status Customer', '1000000.00');
+    const confirmed = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, confirmed.id)).status, 200);
+    const draft = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const cancelled = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await request(`/sales-orders/${cancelled.id}/cancel`, { token: tokens.sales, method: 'POST', body: {} })).status, 200);
+
+    const open = await request(`/customers/${customer.id}/open-orders`, { token: tokens.sales });
+    assert.equal(open.status, 200);
+    assert.deepEqual(open.data.items.map((order) => order.id), [confirmed.id]);
+    assert.equal(draft.status, 'draft');
+  });
+
+  await t.test('receipt authorization and sales officer scoping match existing payment access', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Scope Customer', '1000000.00');
+    const salesOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const managerOrder = await createOrder(tokens.manager, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, salesOrder.id)).status, 200);
+    assert.equal((await confirm(tokens.manager, managerOrder.id)).status, 200);
+
+    const salesOpen = await request(`/customers/${customer.id}/open-orders`, { token: tokens.sales });
+    const managerOpen = await request(`/customers/${customer.id}/open-orders`, { token: tokens.manager });
+    assert.deepEqual(salesOpen.data.items.map((order) => order.id), [salesOrder.id]);
+    assert.deepEqual(managerOpen.data.items.map((order) => order.id), [salesOrder.id, managerOrder.id]);
+    const salesReceipt = await createReceipt(tokens.sales, customer.id, { amount: '95000.00', method: 'cash' });
+    assert.deepEqual(salesReceipt.data.allocations.map((allocation) => allocation.order_id), [salesOrder.id]);
+    const warehouseList = await request(`/customers/${customer.id}/open-orders`, { token: tokens.warehouse });
+    const warehouseReceipt = await createReceipt(tokens.warehouse, customer.id, { amount: '1.00', method: 'cash' });
+    assert.equal(warehouseList.status, 403);
+    assert.equal(warehouseReceipt.status, 403);
+  });
+
+  await t.test('receipt overpayment is rejected without writing receipt or payment rows', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Overpay Customer', '1000000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+    const before = await pool.query(
+      `SELECT (SELECT COUNT(*) FROM payment_receipts WHERE customer_id = $1)::int AS receipts,
+              (SELECT COUNT(*) FROM payments WHERE customer_id = $1)::int AS payments`, [customer.id],
+    );
+    const result = await createReceipt(tokens.sales, customer.id, { amount: '95000.01', method: 'cash' });
+    assert.equal(result.status, 409);
+    assert.deepEqual(result.data, { open_balance: '95000.00', requested: '95000.01' });
+    const after = await pool.query(
+      `SELECT (SELECT COUNT(*) FROM payment_receipts WHERE customer_id = $1)::int AS receipts,
+              (SELECT COUNT(*) FROM payments WHERE customer_id = $1)::int AS payments`, [customer.id],
+    );
+    assert.deepEqual(after.rows[0], before.rows[0]);
+  });
+
+  await t.test('receipt validation rejects invalid formats and JSON numeric amounts', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Validation Customer', '1000000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+    for (const amount of ['0', '-5', '1.234', 1]) {
+      const result = await createReceipt(tokens.sales, customer.id, { amount, method: 'cash' });
+      assert.equal(result.status, 400, `${JSON.stringify(amount)} should be rejected`);
+      assert.ok(Array.isArray(result.payload.data.errors));
+    }
+  });
+
+  await t.test('concurrent receipts cannot over-allocate a customer balance', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Concurrent Receipts Customer', '1000000.00');
+    for (let index = 0; index < 2; index += 1) {
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+    }
+    const results = await Promise.all([
+      createReceipt(tokens.sales, customer.id, { amount: '120000.00', method: 'cash', reference: 'CONCURRENT-A' }),
+      createReceipt(tokens.sales, customer.id, { amount: '120000.00', method: 'bank', reference: 'CONCURRENT-B' }),
+    ]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
+    const balances = await pool.query(
+      `SELECT COALESCE(SUM(paid.amount), 0)::numeric(14,2)::text AS paid,
+              COALESCE(SUM(o.total_amount), 0)::numeric(14,2)::text AS total,
+              BOOL_AND(o.total_amount >= COALESCE(paid.amount, 0)) AS never_overpaid
+       FROM sales_orders o
+       LEFT JOIN LATERAL (SELECT SUM(p.amount) AS amount FROM payments p WHERE p.order_id = o.id) paid ON TRUE
+       WHERE o.customer_id = $1 AND o.status = 'confirmed'`, [customer.id],
+    );
+    assert.equal(balances.rows[0].paid, '120000.00');
+    assert.equal(balances.rows[0].total, '190000.00');
+    assert.equal(balances.rows[0].never_overpaid, true);
+  });
+
+  await t.test('receipt allocation respects payments recorded through the single-order endpoint', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Mixed Payment Customer', '1000000.00');
+    const first = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const second = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, first.id)).status, 200);
+    assert.equal((await confirm(tokens.sales, second.id)).status, 200);
+    const oldPayment = await request(`/sales-orders/${first.id}/payments`, {
+      token: tokens.sales, method: 'POST', body: { amount: '20000.00', method: 'mobile' },
+    });
+    assert.equal(oldPayment.status, 201);
+    const receipt = await createReceipt(tokens.sales, customer.id, { amount: '80000.00', method: 'cash' });
+    assert.equal(receipt.status, 201, JSON.stringify(receipt.payload));
+    assert.deepEqual(receipt.data.allocations.map(({ order_id, applied }) => [order_id, applied]), [
+      [first.id, '75000.00'], [second.id, '5000.00'],
+    ]);
+    const firstOrderPayments = await request(`/payments?order_id=${first.id}`, { token: tokens.sales });
+    assert.deepEqual(firstOrderPayments.data.items.map((payment) => payment.receipt_no), [receipt.data.receipt.receipt_no, null]);
   });
 
   await t.test('insufficient stock returns 409 without changing Dhaka stock', async () => {

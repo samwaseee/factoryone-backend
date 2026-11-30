@@ -525,6 +525,39 @@ Response:
 {"success":true,"data":{"items":[{"occurred_at":"2026-11-28T05:30:51.370Z","event_type":"payment","event_id":1,"reference":"DOC-RECEIPT-01","amount":"50000.00","balance":"140000.00"},{"occurred_at":"2026-11-28T05:30:48.123Z","event_type":"order","event_id":1,"reference":"SO-000001","amount":"190000.00","balance":"190000.00"}],"page":1,"limit":20,"total":2},"message":"Customer ledger retrieved successfully"}
 ```
 
+Receipt payment entries also include nullable `receipt_no`; order entries and payments recorded through the single-order endpoint have `receipt_no: null`.
+
+### `GET /customers/:id/open-orders`
+
+- **Roles:** `sales_officer`, `manager`, `admin`. Sales officers see only orders they created.
+- **Path:** `id` positive integer.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`.
+- Only confirmed orders with a positive outstanding balance are returned, ordered by `confirmed_at` then `id` ascending. Amounts are decimal strings.
+
+```json
+{"success":true,"data":{"items":[{"id":41,"order_no":"SO-000041","confirmed_at":"2026-11-30T10:00:00.000Z","total_amount":"95000.00","paid_amount":"0.00","outstanding_amount":"95000.00"}],"total_outstanding":"95000.00"},"message":"Open orders retrieved successfully"}
+```
+
+### `POST /customers/:id/receipts`
+
+- **Roles:** `sales_officer`, `manager`, `admin`. Sales officers allocate only across orders they created.
+- **Path:** `id` positive integer.
+- **Body:** `amount` positive decimal string matching `^\\d{1,12}(\\.\\d{1,2})?$` (JSON numbers are rejected), `method` (`cash`, `bank`, or `mobile`), optional `reference` string up to 100 characters, and optional `note` string up to 500 characters.
+- The receipt is applied oldest-first to confirmed open orders in one transaction. If it exceeds the visible open balance, no receipt or payment rows are written.
+- **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (`open_balance` and `requested` returned in `data`).
+
+Request:
+
+```json
+{"amount":"142500.00","method":"bank","reference":"RCPT-2026-001","note":"November collection"}
+```
+
+Response:
+
+```json
+{"success":true,"data":{"receipt":{"id":8,"receipt_no":"RC-000008","customer_id":7,"amount":"142500.00","method":"bank","reference":"RCPT-2026-001","created_at":"2026-11-30T10:05:00.000Z"},"allocations":[{"order_id":41,"order_no":"SO-000041","applied":"95000.00","order_paid_after":"95000.00","order_outstanding_after":"0.00"},{"order_id":42,"order_no":"SO-000042","applied":"47500.00","order_paid_after":"47500.00","order_outstanding_after":"47500.00"}],"customer_outstanding_after":"47500.00"},"message":"Receipt recorded successfully"}
+```
+
 ## Leave (legacy)
 
 These routes are retained as legacy functionality. They use the shared approvals and notifications system; the active sales and inventory workflows do not depend on leave requests.
