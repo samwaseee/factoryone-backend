@@ -4,12 +4,12 @@ const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
 const asyncHandler = require('../utils/asyncHandler');
 const validate = require('../utils/validate');
-const { parsePagination } = require('../utils/pagination');
+const { paginationSchema, parsePagination } = require('../utils/pagination');
 const controller = require('../controllers/masterData.controller');
 
 const router = express.Router();
 const idSchema = z.object({ id: z.coerce.number().int().positive() });
-const nameQuerySchema = z.object({ page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20), search: z.string().trim().max(150).optional() });
+const nameQuerySchema = paginationSchema.extend({ search: z.string().trim().max(150).optional() });
 const decimal = z.string().regex(/^\d{1,12}(\.\d{1,2})?$/);
 const stockDecimal = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/);
 const customerSchema = z.object({ name: z.string().trim().min(1).max(150), phone: z.string().trim().max(30).optional(), address: z.string().trim().max(5000).optional(), credit_limit: decimal.optional() });

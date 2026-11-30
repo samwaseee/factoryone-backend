@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { z } = require('zod');
+const jwt = require('jsonwebtoken');
 
 const calls = [];
 let handler;
@@ -22,6 +23,9 @@ const salesOrderService = require('../src/services/salesOrder.service');
 const paymentService = require('../src/services/payment.service');
 const errorHandler = require('../src/middleware/errorHandler');
 const validate = require('../src/utils/validate');
+const authenticate = require('../src/middleware/authenticate');
+const healthController = require('../src/controllers/health.controller');
+const { paginationSchema, parsePagination } = require('../src/utils/pagination');
 
 function setHandler(fn) {
   calls.length = 0;
@@ -61,6 +65,84 @@ test('PostgreSQL client constraint errors map to sanitized HTTP errors', () => {
     assert.equal(response.body.message, expectedMessage);
     assert.equal(JSON.stringify(response.body).includes('sensitive SQL detail'), false);
     assert.equal(JSON.stringify(response.body).includes('raw database message'), false);
+  }
+});
+
+test('health endpoint returns liveness without querying the database', () => {
+  calls.length = 0;
+  let response;
+  healthController.getHealth({}, {
+    status(status) { this.statusCode = status; return this; },
+    json(body) { response = { status: this.statusCode, body }; return this; },
+  });
+  assert.deepEqual(response, { status: 200, body: { success: true, data: { status: 'ok' } } });
+  assert.equal(calls.length, 0);
+});
+
+test('authentication rejects non-HS256 and unsigned JWTs with 401', async () => {
+  const originalSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'unit-test-jwt-secret';
+  const tokens = [
+    jwt.sign({ id: 1, role: 'admin' }, process.env.JWT_SECRET, { algorithm: 'HS384' }),
+    jwt.sign({ id: 1, role: 'admin' }, null, { algorithm: 'none' }),
+  ];
+  try {
+    for (const token of tokens) {
+      calls.length = 0;
+      const error = await new Promise((resolve) => {
+        authenticate({ get: () => `Bearer ${token}` }, {}, resolve);
+      });
+      assert.equal(error.status, 401);
+      assert.equal(calls.length, 0, 'rejected tokens must not trigger a database lookup');
+    }
+  } finally {
+    if (originalSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalSecret;
+  }
+});
+
+test('customer list clamps limit=1000 to 100 returned rows', async (t) => {
+  const express = require('express');
+  const authenticatePath = require.resolve('../src/middleware/authenticate');
+  const authorizePath = require.resolve('../src/middleware/authorize');
+  const previousAuthenticate = require.cache[authenticatePath];
+  const previousAuthorize = require.cache[authorizePath];
+  require.cache[authenticatePath] = {
+    id: authenticatePath, filename: authenticatePath, loaded: true,
+    exports: (req, res, next) => { req.user = { id: 1, role: 'sales_officer' }; next(); },
+  };
+  require.cache[authorizePath] = {
+    id: authorizePath, filename: authorizePath, loaded: true,
+    exports: () => (req, res, next) => next(),
+  };
+
+  try {
+    const masterDataRoutes = require('../src/routes/masterData.routes');
+    const app = express();
+    app.use(masterDataRoutes);
+    setHandler((sql, params) => {
+      if (sql.startsWith('SELECT c.* FROM customers')) {
+        return { rows: Array.from({ length: params[1] }, (_, id) => ({ id: id + 1 })), rowCount: params[1] };
+      }
+      if (sql.startsWith('SELECT COUNT(*)::int AS total FROM customers')) return { rows: [{ total: 1000 }], rowCount: 1 };
+      throw new Error(`Unexpected query: ${sql}`);
+    });
+
+    const server = app.listen(0, '127.0.0.1');
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    await new Promise((resolve) => server.once('listening', resolve));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/customers?limit=1000`);
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.data.items.length, 100);
+    assert.equal(body.data.limit, 100);
+    assert.equal(calls.find(({ sql }) => sql.startsWith('SELECT c.* FROM customers')).params[1], 100);
+    assert.equal(parsePagination(paginationSchema.parse({ limit: '1000' })).limit, 100);
+  } finally {
+    if (previousAuthenticate) require.cache[authenticatePath] = previousAuthenticate;
+    else delete require.cache[authenticatePath];
+    if (previousAuthorize) require.cache[authorizePath] = previousAuthorize;
+    else delete require.cache[authorizePath];
   }
 });
 

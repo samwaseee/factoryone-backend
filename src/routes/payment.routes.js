@@ -4,7 +4,7 @@ const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
 const asyncHandler = require('../utils/asyncHandler');
 const validate = require('../utils/validate');
-const { parsePagination } = require('../utils/pagination');
+const { paginationSchema, parsePagination } = require('../utils/pagination');
 const controller = require('../controllers/payment.controller');
 
 const router = express.Router();
@@ -12,12 +12,11 @@ const idSchema = z.object({ id: z.coerce.number().int().positive() });
 const amountSchema = z.string().regex(/^\d{1,12}(\.\d{1,2})?$/)
   .refine((value) => !/^0+(\.0+)?$/.test(value), 'amount must be greater than zero');
 const createSchema = z.object({ amount: amountSchema, method: z.enum(['cash', 'bank', 'mobile']).default('cash'), reference: z.string().trim().max(100).optional() });
-const listSchema = z.object({
-  page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20),
+const listSchema = paginationSchema.extend({
   customer_id: z.coerce.number().int().positive().optional(), order_id: z.coerce.number().int().positive().optional(),
   from: z.iso.date().optional(), to: z.iso.date().optional(),
 }).refine((value) => !value.from || !value.to || value.from <= value.to, { path: ['to'], message: 'to must be on or after from' });
-const ledgerQuerySchema = z.object({ page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20) });
+const ledgerQuerySchema = paginationSchema;
 function validateId(req, res, next) {
   const parsed = idSchema.safeParse(req.params);
   if (!parsed.success) return next(Object.assign(new Error('Invalid id'), { status: 400 }));

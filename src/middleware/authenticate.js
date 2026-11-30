@@ -26,7 +26,7 @@ const authenticate = asyncHandler(async (req, res, next) => {
 
   let payload;
   try {
-    payload = jwt.verify(match[1], getJwtSecret());
+    payload = jwt.verify(match[1], getJwtSecret(), { algorithms: ['HS256'] });
   } catch (error) {
     if (
       error instanceof jwt.JsonWebTokenError

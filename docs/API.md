@@ -58,6 +58,15 @@ For example, an initial payment with more than two decimal places returns:
 
 `400` means invalid input (including database check-constraint violations), `401` means missing/invalid authentication, `403` means the authenticated role or user is not allowed, `404` means the requested record/route was not found, and `409` means a state or balance conflict (including duplicate values and foreign-key violations). Database error details are not returned to clients. Unhandled server/database errors return `500` with message `Internal server error`.
 
+## Health
+
+### `GET /health`
+
+- **Roles:** Public.
+- **Query/body:** None.
+- **Success:** `200` with `{"success":true,"data":{"status":"ok"}}`.
+- This is an API liveness check and does not query PostgreSQL.
+
 ## Dashboard
 
 ### `GET /dashboard/summary`
@@ -515,6 +524,28 @@ Response:
 ```json
 {"success":true,"data":{"items":[{"occurred_at":"2026-11-28T05:30:51.370Z","event_type":"payment","event_id":1,"reference":"DOC-RECEIPT-01","amount":"50000.00","balance":"140000.00"},{"occurred_at":"2026-11-28T05:30:48.123Z","event_type":"order","event_id":1,"reference":"SO-000001","amount":"190000.00","balance":"190000.00"}],"page":1,"limit":20,"total":2},"message":"Customer ledger retrieved successfully"}
 ```
+
+## Leave (legacy)
+
+These routes are retained as legacy functionality. They use the shared approvals and notifications system; the active sales and inventory workflows do not depend on leave requests.
+
+### `POST /leave`
+
+- **Roles:** Any authenticated user.
+- **Body:** `type` enum (`annual`, `sick`, `casual`, `unpaid`), `from_date` and `to_date` ISO dates (`to_date` must not precede `from_date`), and `reason` string (1–2000 characters).
+- **Success:** `201`; errors: `400`, `401`, `409` (overlapping request).
+
+### `GET /leave/mine`
+
+- **Roles:** Any authenticated user.
+- **Query/body:** None.
+- **Success:** `200` with the caller's leave requests; errors: `401`.
+
+### `POST /leave/:id/cancel`
+
+- **Roles:** Authenticated requester only.
+- **Path:** `id` positive integer. No request body.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (request is not pending).
 
 ## Notifications
 

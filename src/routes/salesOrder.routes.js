@@ -4,7 +4,7 @@ const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
 const asyncHandler = require('../utils/asyncHandler');
 const validate = require('../utils/validate');
-const { parsePagination } = require('../utils/pagination');
+const { paginationSchema, parsePagination } = require('../utils/pagination');
 const controller = require('../controllers/salesOrder.controller');
 
 const router = express.Router();
@@ -27,8 +27,7 @@ const createSchema = z.object({
     .refine((items) => new Set(items.map((item) => item.product_id)).size === items.length, 'products must be unique'),
   note: z.string().trim().max(2000).optional(),
 });
-const orderQuerySchema = z.object({
-  page: z.coerce.number().int().positive().optional().default(1), limit: z.coerce.number().int().optional().default(20),
+const orderQuerySchema = paginationSchema.extend({
   status: z.enum(['draft', 'confirmed', 'cancelled']).optional(), customer_id: z.coerce.number().int().positive().optional(),
   mine: z.enum(['true', 'false']).optional(),
 });

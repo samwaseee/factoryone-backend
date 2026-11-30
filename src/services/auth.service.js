@@ -67,7 +67,7 @@ async function login(email, password) {
   const token = jwt.sign(
     { id: user.id, role: user.role },
     getJwtSecret(),
-    { expiresIn: process.env.JWT_EXPIRES_IN || '8h' },
+    { expiresIn: process.env.JWT_EXPIRES_IN || '8h', algorithm: 'HS256' },
   );
 
   return { token, user: toPublicUser(user) };
