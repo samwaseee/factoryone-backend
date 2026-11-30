@@ -36,6 +36,7 @@ async function seed() {
     await client.query('BEGIN');
     await client.query(`
       TRUNCATE TABLE
+        idempotency_keys,
         stock_transfer_items,
         stock_transfers,
         payments,

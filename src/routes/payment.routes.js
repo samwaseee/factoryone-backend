@@ -11,12 +11,14 @@ const router = express.Router();
 const idSchema = z.object({ id: z.coerce.number().int().positive() });
 const amountSchema = z.string().regex(/^\d{1,12}(\.\d{1,2})?$/)
   .refine((value) => !/^0+(\.0+)?$/.test(value), 'amount must be greater than zero');
-const createSchema = z.object({ amount: amountSchema, method: z.enum(['cash', 'bank', 'mobile']).default('cash'), reference: z.string().trim().max(100).optional() });
+const requestIdSchema = z.string().uuid();
+const createSchema = z.object({ amount: amountSchema, method: z.enum(['cash', 'bank', 'mobile']).default('cash'), reference: z.string().trim().max(100).optional(), request_id: requestIdSchema.optional() });
 const receiptSchema = z.object({
   amount: amountSchema,
   method: z.enum(['cash', 'bank', 'mobile']),
   reference: z.string().trim().max(100).optional(),
   note: z.string().trim().max(500).optional(),
+  request_id: requestIdSchema.optional(),
 });
 const listSchema = paginationSchema.extend({
   customer_id: z.coerce.number().int().positive().optional(), order_id: z.coerce.number().int().positive().optional(),
@@ -56,13 +58,13 @@ function validateLedgerQuery(req, res, next) {
  *       required: true
  *       content:
  *         application/json:
- *           schema: { type: object, required: [amount], properties: { amount: { type: string }, method: { type: string, enum: [cash, bank, mobile] }, reference: { type: string } } }
+ *           schema: { type: object, required: [amount], properties: { amount: { type: string }, method: { type: string, enum: [cash, bank, mobile] }, reference: { type: string }, request_id: { type: string, format: uuid, description: Optional idempotency key; replays the original response for the same request } } }
  *     responses:
  *       201: { description: Payment recorded with updated totals }
  *       400: { description: Invalid payment }
  *       403: { description: Forbidden }
  *       404: { description: Sales order not found }
- *       409: { description: Payment exceeds outstanding amount }
+ *       409: { description: Payment exceeds outstanding amount, order is not confirmed, or request_id was used for a different request }
  */
 router.post('/sales-orders/:id/payments', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(createSchema), asyncHandler(controller.create));
 
@@ -100,13 +102,14 @@ router.get('/customers/:id/open-orders', authenticate, authorize('sales_officer'
  *               method: { type: string, enum: [cash, bank, mobile] }
  *               reference: { type: string, maxLength: 100 }
  *               note: { type: string, maxLength: 500 }
+ *               request_id: { type: string, format: uuid, description: Optional idempotency key; replays the original response for the same request }
  *     responses:
  *       201: { description: Receipt recorded and allocated }
  *       400: { description: Invalid receipt body }
  *       401: { description: Authentication required }
  *       403: { description: Forbidden }
  *       404: { description: Customer not found }
- *       409: { description: Receipt exceeds open balance; data includes open_balance and requested }
+ *       409: { description: Receipt exceeds open balance; data includes open_balance and requested. Also returned when request_id was used for a different request }
  */
 router.post('/customers/:id/receipts', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(receiptSchema), asyncHandler(controller.createReceipt));
 
