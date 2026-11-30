@@ -1,4 +1,5 @@
 const { pool } = require('../db/pool');
+const { createHash } = require('node:crypto');
 const { httpError } = require('./approval/approval.service');
 const { withTransaction } = require('./transaction');
 
@@ -37,7 +38,51 @@ async function createWithClient(client, orderId, input, actor, order = null) {
 }
 
 async function create(orderId, input, actor) {
-  return withTransaction((client) => createWithClient(client, orderId, input, actor));
+  if (!input.request_id) return withTransaction((client) => createWithClient(client, orderId, input, actor));
+  const requestHash = hashRequest('order_payment', orderId, input);
+  return withTransaction(async (client) => {
+    const replay = await reserveIdempotencyKey(client, actor.id, input.request_id, requestHash);
+    if (replay) return replay;
+    const data = await createWithClient(client, orderId, input, actor);
+    await saveIdempotencyResponse(client, actor.id, input.request_id, data);
+    return data;
+  });
+}
+
+function hashRequest(operation, resourceId, input) {
+  const resourceField = operation === 'customer_receipt' ? 'customer_id' : 'order_id';
+  const canonicalFields = { operation };
+  canonicalFields[resourceField] = Number(resourceId);
+  canonicalFields.amount = input.amount;
+  canonicalFields.method = input.method;
+  canonicalFields.reference = input.reference ?? null;
+  const canonical = JSON.stringify(canonicalFields);
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+async function reserveIdempotencyKey(client, userId, requestId, requestHash) {
+  const inserted = await client.query(
+    `INSERT INTO idempotency_keys (user_id, request_id, request_hash)
+     VALUES ($1, $2, $3) ON CONFLICT (user_id, request_id) DO NOTHING
+     RETURNING request_id`,
+    [userId, requestId, requestHash],
+  );
+  if (inserted.rowCount) return null;
+  const existing = await client.query(
+    'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND request_id = $2',
+    [userId, requestId],
+  );
+  if (existing.rows[0].request_hash !== requestHash) {
+    throw httpError('request_id already used for a different request', 409);
+  }
+  return existing.rows[0].response;
+}
+
+async function saveIdempotencyResponse(client, userId, requestId, response) {
+  await client.query(
+    'UPDATE idempotency_keys SET response = $3::jsonb WHERE user_id = $1 AND request_id = $2',
+    [userId, requestId, JSON.stringify(response)],
+  );
 }
 
 async function openOrders(customerId, actor) {
@@ -72,6 +117,11 @@ async function openOrders(customerId, actor) {
 
 async function createReceipt(customerId, input, actor) {
   return withTransaction(async (client) => {
+    const requestHash = input.request_id ? hashRequest('customer_receipt', customerId, input) : null;
+    if (input.request_id) {
+      const replay = await reserveIdempotencyKey(client, actor.id, input.request_id, requestHash);
+      if (replay) return replay;
+    }
     const lockedCustomer = await client.query('SELECT id FROM customers WHERE id = $1 FOR UPDATE', [customerId]);
     if (!lockedCustomer.rowCount) throw httpError('Customer not found', 404);
 
@@ -165,11 +215,13 @@ async function createReceipt(customerId, input, actor) {
        FROM balances WHERE ($2::int IS NULL OR created_by = $2)`,
       [customerId, ownerId],
     );
-    return {
+    const response = {
       receipt,
       allocations,
       customer_outstanding_after: outstanding.rows[0].customer_outstanding_after,
     };
+    if (input.request_id) await saveIdempotencyResponse(client, actor.id, input.request_id, response);
+    return response;
   });
 }
 

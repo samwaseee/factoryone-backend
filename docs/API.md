@@ -489,13 +489,14 @@ Response:
 ### `POST /sales-orders/:id/payments`
 
 - **Path:** `id` positive integer.
-- **Body:** `amount` positive decimal string required; `method` is `cash`, `bank`, or `mobile` (defaults to `cash`); optional `reference` string.
+- **Body:** `amount` positive decimal string required; `method` is `cash`, `bank`, or `mobile` (defaults to `cash`); optional `reference` string and optional `request_id` UUID.
+- When `request_id` is supplied, repeating the same request as the same user returns the original response without writing another payment. Reusing it for another operation or with a different order, amount, method, or reference returns `409` (`request_id already used for a different request`). A failed request rolls back its key, so it can be corrected and retried with that UUID. Keys are scoped by user.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (order not confirmed or amount exceeds outstanding).
 
 Request:
 
 ```json
-{"amount":"50000.00","method":"bank","reference":"DOC-RECEIPT-01"}
+{"amount":"50000.00","method":"bank","reference":"DOC-RECEIPT-01","request_id":"6d43b174-14ca-4b14-b36c-adf6b9b81ec0"}
 ```
 
 Response:
@@ -542,14 +543,15 @@ Receipt payment entries also include nullable `receipt_no`; order entries and pa
 
 - **Roles:** `sales_officer`, `manager`, `admin`. Sales officers allocate only across orders they created.
 - **Path:** `id` positive integer.
-- **Body:** `amount` positive decimal string matching `^\\d{1,12}(\\.\\d{1,2})?$` (JSON numbers are rejected), `method` (`cash`, `bank`, or `mobile`), optional `reference` string up to 100 characters, and optional `note` string up to 500 characters.
+- **Body:** `amount` positive decimal string matching `^\\d{1,12}(\\.\\d{1,2})?$` (JSON numbers are rejected), `method` (`cash`, `bank`, or `mobile`), optional `reference` string up to 100 characters, optional `note` string up to 500 characters, and optional `request_id` UUID.
+- When `request_id` is supplied, repeating the same request as the same user returns the original response without creating another receipt or payment. Reusing it for another operation or with a different customer, amount, method, or reference returns `409` (`request_id already used for a different request`). A failed request rolls back its key, so it can be corrected and retried with that UUID. Keys are scoped by user.
 - The receipt is applied oldest-first to confirmed open orders in one transaction. If it exceeds the visible open balance, no receipt or payment rows are written.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (`open_balance` and `requested` returned in `data`).
 
 Request:
 
 ```json
-{"amount":"142500.00","method":"bank","reference":"RCPT-2026-001","note":"November collection"}
+{"amount":"142500.00","method":"bank","reference":"RCPT-2026-001","note":"November collection","request_id":"b3dcc183-7250-448e-8d5f-b1dca85d2d34"}
 ```
 
 Response:

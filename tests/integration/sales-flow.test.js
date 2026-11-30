@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
@@ -473,6 +474,129 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     const cancelPaid = await request(`/sales-orders/${happyOrder.id}/cancel`, { token: tokens.sales, method: 'POST', body: {} });
     assert.equal(cancelPaid.status, 409);
     assert.equal(await getStock(tokens.warehouse, chattogram.id, product12.id), '190.000');
+  });
+
+  await t.test('single-order payment idempotency: replay, concurrency, conflicts, rollback, user scope, and legacy requests', async () => {
+    async function confirmedOrder(label) {
+      const customer = await createCustomer(tokens.sales, `Idempotent payment ${label}`, '1000000.00');
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+      return { customer, order };
+    }
+    async function paymentState(orderId) {
+      return (await pool.query(
+        `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount), 0)::numeric(14,2)::text AS paid,
+                (o.total_amount - COALESCE(SUM(amount), 0))::numeric(14,2)::text AS outstanding
+         FROM sales_orders o LEFT JOIN payments p ON p.order_id = o.id WHERE o.id = $1 GROUP BY o.id`, [orderId],
+      )).rows[0];
+    }
+    const { order: replayOrder } = await confirmedOrder('replay');
+    const replayId = randomUUID();
+    const replayBody = { amount: '10000.00', method: 'bank', reference: 'IDEMPOTENT-REPLAY', request_id: replayId };
+    const first = await request(`/sales-orders/${replayOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: replayBody });
+    const repeated = await request(`/sales-orders/${replayOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: replayBody });
+    assert.equal(first.status, 201); assert.equal(repeated.status, 201);
+    assert.deepEqual(repeated.data, first.data);
+    assert.deepEqual(await paymentState(replayOrder.id), { count: 1, paid: '10000.00', outstanding: '85000.00' });
+
+    const { order: concurrentOrder } = await confirmedOrder('concurrent');
+    const concurrentBody = { amount: '12000.00', method: 'cash', request_id: randomUUID() };
+    const concurrent = await Promise.all([1, 2].map(() => request(`/sales-orders/${concurrentOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: concurrentBody })));
+    assert.deepEqual(concurrent.map((item) => item.status), [201, 201]);
+    assert.deepEqual(concurrent[0].data, concurrent[1].data);
+    assert.deepEqual(await paymentState(concurrentOrder.id), { count: 1, paid: '12000.00', outstanding: '83000.00' });
+
+    const { order: conflictOrder } = await confirmedOrder('conflict');
+    const conflictId = randomUUID();
+    const conflictFirst = await request(`/sales-orders/${conflictOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '10000.00', method: 'cash', request_id: conflictId } });
+    const conflictAgain = await request(`/sales-orders/${conflictOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '11000.00', method: 'cash', request_id: conflictId } });
+    assert.equal(conflictFirst.status, 201); assert.equal(conflictAgain.status, 409);
+    assert.equal(conflictAgain.payload.message, 'request_id already used for a different request');
+    assert.deepEqual(await paymentState(conflictOrder.id), { count: 1, paid: '10000.00', outstanding: '85000.00' });
+
+    const { order: retryOrder } = await confirmedOrder('retry');
+    const retryId = randomUUID();
+    const rejected = await request(`/sales-orders/${retryOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '95000.01', method: 'cash', request_id: retryId } });
+    assert.equal(rejected.status, 409);
+    const retried = await request(`/sales-orders/${retryOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '95000.00', method: 'cash', request_id: retryId } });
+    assert.equal(retried.status, 201);
+    assert.deepEqual(await paymentState(retryOrder.id), { count: 1, paid: '95000.00', outstanding: '0.00' });
+
+    const { order: sharedOrder } = await confirmedOrder('user scope');
+    const sharedId = randomUUID();
+    const sharedBody = { amount: '10000.00', method: 'bank', request_id: sharedId };
+    const salesPayment = await request(`/sales-orders/${sharedOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: sharedBody });
+    const managerPayment = await request(`/sales-orders/${sharedOrder.id}/payments`, { token: tokens.manager, method: 'POST', body: sharedBody });
+    assert.equal(salesPayment.status, 201); assert.equal(managerPayment.status, 201);
+    assert.notEqual(salesPayment.data.id, managerPayment.data.id);
+    assert.deepEqual(await paymentState(sharedOrder.id), { count: 2, paid: '20000.00', outstanding: '75000.00' });
+
+    const { order: legacyOrder } = await confirmedOrder('legacy');
+    const legacy = await request(`/sales-orders/${legacyOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '5000.00', method: 'cash' } });
+    assert.equal(legacy.status, 201);
+    assert.deepEqual(await paymentState(legacyOrder.id), { count: 1, paid: '5000.00', outstanding: '90000.00' });
+  });
+
+  await t.test('customer receipt idempotency: replay, concurrency, conflicts, rollback, user scope, and legacy requests', async () => {
+    async function customerWithOrder(label) {
+      const customer = await createCustomer(tokens.sales, `Idempotent receipt ${label}`, '1000000.00');
+      const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+      assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+      return { customer, order };
+    }
+    async function receiptState(customerId) {
+      return (await pool.query(
+        `SELECT (SELECT COUNT(*)::int FROM payment_receipts WHERE customer_id = $1) AS receipts,
+                (SELECT COUNT(*)::int FROM payments WHERE customer_id = $1) AS payments,
+                (SELECT COALESCE(SUM(total_amount - COALESCE(paid.amount, 0)), 0)::numeric(14,2)::text
+                 FROM sales_orders o LEFT JOIN LATERAL (SELECT SUM(p.amount) AS amount FROM payments p WHERE p.order_id = o.id) paid ON TRUE
+                 WHERE o.customer_id = $1 AND o.status = 'confirmed') AS outstanding`, [customerId],
+      )).rows[0];
+    }
+    const { customer: replayCustomer } = await customerWithOrder('replay');
+    const replayBody = { amount: '10000.00', method: 'bank', reference: 'RECEIPT-REPLAY', request_id: randomUUID() };
+    const first = await createReceipt(tokens.sales, replayCustomer.id, replayBody);
+    const repeated = await createReceipt(tokens.sales, replayCustomer.id, replayBody);
+    assert.equal(first.status, 201); assert.equal(repeated.status, 201);
+    assert.deepEqual(repeated.data, first.data);
+    assert.deepEqual(await receiptState(replayCustomer.id), { receipts: 1, payments: 1, outstanding: '85000.00' });
+
+    const { customer: concurrentCustomer } = await customerWithOrder('concurrent');
+    const concurrentBody = { amount: '12000.00', method: 'cash', request_id: randomUUID() };
+    const concurrent = await Promise.all([1, 2].map(() => createReceipt(tokens.sales, concurrentCustomer.id, concurrentBody)));
+    assert.deepEqual(concurrent.map((item) => item.status), [201, 201]);
+    assert.deepEqual(concurrent[0].data, concurrent[1].data);
+    assert.deepEqual(await receiptState(concurrentCustomer.id), { receipts: 1, payments: 1, outstanding: '83000.00' });
+
+    const { customer: conflictCustomer } = await customerWithOrder('conflict');
+    const conflictId = randomUUID();
+    const conflictFirst = await createReceipt(tokens.sales, conflictCustomer.id, { amount: '10000.00', method: 'cash', request_id: conflictId });
+    const conflictAgain = await createReceipt(tokens.sales, conflictCustomer.id, { amount: '11000.00', method: 'cash', request_id: conflictId });
+    assert.equal(conflictFirst.status, 201); assert.equal(conflictAgain.status, 409);
+    assert.equal(conflictAgain.payload.message, 'request_id already used for a different request');
+    assert.deepEqual(await receiptState(conflictCustomer.id), { receipts: 1, payments: 1, outstanding: '85000.00' });
+
+    const { customer: retryCustomer } = await customerWithOrder('retry');
+    const retryId = randomUUID();
+    const rejected = await createReceipt(tokens.sales, retryCustomer.id, { amount: '95000.01', method: 'cash', request_id: retryId });
+    assert.equal(rejected.status, 409);
+    const retried = await createReceipt(tokens.sales, retryCustomer.id, { amount: '95000.00', method: 'cash', request_id: retryId });
+    assert.equal(retried.status, 201);
+    assert.deepEqual(await receiptState(retryCustomer.id), { receipts: 1, payments: 1, outstanding: '0.00' });
+
+    const { customer: sharedCustomer } = await customerWithOrder('user scope');
+    const sharedId = randomUUID();
+    const sharedBody = { amount: '10000.00', method: 'cash', request_id: sharedId };
+    const salesReceipt = await createReceipt(tokens.sales, sharedCustomer.id, sharedBody);
+    const managerReceipt = await createReceipt(tokens.manager, sharedCustomer.id, sharedBody);
+    assert.equal(salesReceipt.status, 201); assert.equal(managerReceipt.status, 201);
+    assert.notEqual(salesReceipt.data.receipt.id, managerReceipt.data.receipt.id);
+    assert.deepEqual(await receiptState(sharedCustomer.id), { receipts: 2, payments: 2, outstanding: '75000.00' });
+
+    const { customer: legacyCustomer } = await customerWithOrder('legacy');
+    const legacy = await createReceipt(tokens.sales, legacyCustomer.id, { amount: '5000.00', method: 'cash' });
+    assert.equal(legacy.status, 201);
+    assert.deepEqual(await receiptState(legacyCustomer.id), { receipts: 1, payments: 1, outstanding: '90000.00' });
   });
 
   await t.test('customer totals count confirmed orders only and reconcile with payments', async () => {
