@@ -56,6 +56,7 @@ function hashRequest(operation, resourceId, input) {
   canonicalFields.amount = input.amount;
   canonicalFields.method = input.method;
   canonicalFields.reference = input.reference ?? null;
+  if (operation === 'customer_receipt') canonicalFields.note = input.note ?? null;
   const canonical = JSON.stringify(canonicalFields);
   return createHash('sha256').update(canonical).digest('hex');
 }
