@@ -785,11 +785,13 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
       )).rows[0];
     }
     const { customer: replayCustomer } = await customerWithOrder('replay');
-    const replayBody = { amount: '10000.00', method: 'bank', reference: 'RECEIPT-REPLAY', request_id: randomUUID() };
+    const replayBody = { amount: '10000.00', method: 'bank', reference: 'RECEIPT-REPLAY', note: '  Same normalized note  ', request_id: randomUUID() };
     const first = await createReceipt(tokens.sales, replayCustomer.id, replayBody);
-    const repeated = await createReceipt(tokens.sales, replayCustomer.id, replayBody);
+    const repeated = await createReceipt(tokens.sales, replayCustomer.id, { ...replayBody, note: 'Same normalized note' });
     assert.equal(first.status, 201); assert.equal(repeated.status, 201);
     assert.deepEqual(repeated.data, first.data);
+    const replayNote = await pool.query('SELECT note FROM payment_receipts WHERE id = $1', [first.data.receipt.id]);
+    assert.equal(replayNote.rows[0].note, 'Same normalized note');
     assert.deepEqual(await receiptState(replayCustomer.id), { receipts: 1, payments: 1, outstanding: '85000.00' });
 
     const { customer: concurrentCustomer } = await customerWithOrder('concurrent');
@@ -807,10 +809,30 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(conflictAgain.payload.message, 'request_id already used for a different request');
     assert.deepEqual(await receiptState(conflictCustomer.id), { receipts: 1, payments: 1, outstanding: '85000.00' });
 
+    const { customer: noteConflictCustomer } = await customerWithOrder('note conflict');
+    const noteConflictId = randomUUID();
+    const noteConflictFirst = await createReceipt(tokens.sales, noteConflictCustomer.id, {
+      amount: '10000.00', method: 'cash', note: 'Original note', request_id: noteConflictId,
+    });
+    const noteConflictAgain = await createReceipt(tokens.sales, noteConflictCustomer.id, {
+      amount: '10000.00', method: 'cash', note: 'Changed note', request_id: noteConflictId,
+    });
+    assert.equal(noteConflictFirst.status, 201);
+    assert.equal(noteConflictAgain.status, 409);
+    assert.equal(noteConflictAgain.payload.message, 'request_id already used for a different request');
+    assert.deepEqual(await receiptState(noteConflictCustomer.id), { receipts: 1, payments: 1, outstanding: '85000.00' });
+
     const { customer: retryCustomer } = await customerWithOrder('retry');
     const retryId = randomUUID();
     const rejected = await createReceipt(tokens.sales, retryCustomer.id, { amount: '95000.01', method: 'cash', request_id: retryId });
     assert.equal(rejected.status, 409);
+    const failedIdempotencyKey = await pool.query(
+      `SELECT 1 FROM idempotency_keys
+       WHERE user_id = (SELECT id FROM users WHERE email = 'sales_officer@factoryone.com')
+         AND request_id = $1`,
+      [retryId],
+    );
+    assert.equal(failedIdempotencyKey.rowCount, 0);
     const retried = await createReceipt(tokens.sales, retryCustomer.id, { amount: '95000.00', method: 'cash', request_id: retryId });
     assert.equal(retried.status, 201);
     assert.deepEqual(await receiptState(retryCustomer.id), { receipts: 1, payments: 1, outstanding: '0.00' });
@@ -1044,6 +1066,41 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
       assert.equal(result.status, 400, `${JSON.stringify(amount)} should be rejected`);
       assert.ok(Array.isArray(result.payload.data.errors));
     }
+    const nullNote = await createReceipt(tokens.sales, customer.id, {
+      amount: '1000.00', method: 'cash', note: null, request_id: randomUUID(),
+    });
+    assert.equal(nullNote.status, 400);
+  });
+
+  await t.test('receipt note normalization distinguishes omitted from blank and replays normalized blanks', async () => {
+    const customer = await createCustomer(tokens.sales, 'Integration Receipt Note Normalization Customer', '1000000.00');
+    const order = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    assert.equal((await confirm(tokens.sales, order.id)).status, 200);
+
+    const omittedNoteId = randomUUID();
+    const omittedNote = await createReceipt(tokens.sales, customer.id, {
+      amount: '1000.00', method: 'cash', request_id: omittedNoteId,
+    });
+    assert.equal(omittedNote.status, 201);
+    const omittedNoteRow = await pool.query('SELECT note FROM payment_receipts WHERE id = $1', [omittedNote.data.receipt.id]);
+    assert.equal(omittedNoteRow.rows[0].note, null);
+    const emptyNoteConflict = await createReceipt(tokens.sales, customer.id, {
+      amount: '1000.00', method: 'cash', note: '', request_id: omittedNoteId,
+    });
+    assert.equal(emptyNoteConflict.status, 409);
+
+    const emptyNoteId = randomUUID();
+    const emptyNote = await createReceipt(tokens.sales, customer.id, {
+      amount: '1000.00', method: 'cash', note: '', request_id: emptyNoteId,
+    });
+    assert.equal(emptyNote.status, 201);
+    const whitespaceNoteRetry = await createReceipt(tokens.sales, customer.id, {
+      amount: '1000.00', method: 'cash', note: '   ', request_id: emptyNoteId,
+    });
+    assert.equal(whitespaceNoteRetry.status, 201);
+    assert.deepEqual(whitespaceNoteRetry.data, emptyNote.data);
+    const emptyNoteRow = await pool.query('SELECT note FROM payment_receipts WHERE id = $1', [emptyNote.data.receipt.id]);
+    assert.equal(emptyNoteRow.rows[0].note, '');
   });
 
   await t.test('concurrent receipts cannot over-allocate a customer balance', async () => {
