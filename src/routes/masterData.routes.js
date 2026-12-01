@@ -10,6 +10,7 @@ const controller = require('../controllers/masterData.controller');
 const router = express.Router();
 const idSchema = z.object({ id: z.coerce.number().int().positive() });
 const nameQuerySchema = paginationSchema.extend({ search: z.string().trim().max(150).optional() });
+const customerQuerySchema = nameQuerySchema.extend({ has_dues: z.enum(['true', 'false']).optional(), sort: z.enum(['name', 'dues']).optional() });
 const decimal = z.string().regex(/^\d{1,12}(\.\d{1,2})?$/);
 const stockDecimal = z.string().regex(/^\d{1,11}(\.\d{1,3})?$/);
 const customerSchema = z.object({ name: z.string().trim().min(1).max(150), phone: z.string().trim().max(30).optional(), address: z.string().trim().max(5000).optional(), credit_limit: decimal.optional() });
@@ -38,22 +39,32 @@ function validateNameQuery(req, res, next) {
   req.masterFilters = { ...parsePagination(parsed.data), search: parsed.data.search || null };
   return next();
 }
+function validateCustomerQuery(req, res, next) {
+  const parsed = customerQuerySchema.safeParse(req.query);
+  if (!parsed.success) return next(Object.assign(new Error('Invalid list filters'), { status: 400 }));
+  req.masterFilters = { ...parsePagination(parsed.data), search: parsed.data.search || null,
+    hasDues: parsed.data.has_dues === 'true', sort: parsed.data.sort || 'name' };
+  return next();
+}
 
 /** @swagger
  * /api/v1/customers:
  *   get:
- *     summary: List customers with optional name search
+ *     summary: List customers with optional name or phone search, dues filtering, and sorting
  *     tags: [Customers]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - { in: query, name: page, schema: { type: integer, default: 1 } }
  *       - { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }
  *       - { in: query, name: search, schema: { type: string } }
+ *       - { in: query, name: has_dues, description: Filter to customers with caller-visible dues, schema: { type: boolean } }
+ *       - { in: query, name: sort, schema: { type: string, enum: [name, dues], default: name } }
  *     responses:
- *       200: { description: Customers retrieved }
+ *       200: { description: Customers retrieved with outstanding, my_outstanding, and available_credit as decimal strings }
+ *       400: { description: Invalid list filters }
  *       403: { description: Forbidden }
  */
-router.get('/customers', authenticate, authorize('sales_officer', 'manager', 'admin'), validateNameQuery, asyncHandler(controller.listCustomers));
+router.get('/customers', authenticate, authorize('sales_officer', 'manager', 'admin'), validateCustomerQuery, asyncHandler(controller.listCustomers));
 
 /** @swagger
  * /api/v1/customers:
@@ -81,7 +92,7 @@ router.post('/customers', authenticate, authorize('sales_officer', 'manager', 'a
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
  *     responses:
- *       200: { description: Customer retrieved }
+ *       200: { description: Customer retrieved with my_outstanding and available_credit as decimal strings }
  *       403: { description: Forbidden }
  *       404: { description: Customer not found }
  */

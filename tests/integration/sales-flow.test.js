@@ -626,6 +626,91 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(draftOrder.status, 'draft');
   });
 
+  await t.test('customer dues are role-scoped, payment-safe, filterable, and sorted before pagination', async () => {
+    const suffix = randomUUID();
+    const email = `integration_sales2_${suffix}@factoryone.com`;
+    const secondOfficer = await pool.query(
+      `INSERT INTO users (full_name, email, password_hash, role, department_id)
+       SELECT 'Integration Sales Officer 2', $1, password_hash, 'sales_officer', department_id
+       FROM users WHERE email = 'sales_officer@factoryone.com' RETURNING id`, [email],
+    );
+    const secondLogin = await request('/auth/login', { method: 'POST', body: { email, password: 'Demo@123' } });
+    assert.equal(secondLogin.status, 200, JSON.stringify(secondLogin.payload));
+    const secondToken = secondLogin.data.token;
+    const officers = await pool.query(
+      `SELECT id, email FROM users WHERE email = ANY($1::text[])`,
+      [['sales_officer@factoryone.com', email]],
+    );
+    const salesId = officers.rows.find((row) => row.email === 'sales_officer@factoryone.com').id;
+    const secondId = secondOfficer.rows[0].id;
+    const customers = {};
+    for (const [key, credit] of [['shared', '250.00'], ['second', '100.00'], ['third', '1000.00'], ['empty', '500.00']]) {
+      customers[key] = await createCustomer(tokens.sales, `Integration Dues ${suffix} ${key}`, credit);
+      customers[key].phone = `+880${suffix.replace(/\D/g, '').slice(0, 10)}${key}`;
+      await pool.query('UPDATE customers SET phone = $2 WHERE id = $1', [customers[key].id, customers[key].phone]);
+    }
+    const orderRows = await pool.query(
+      `INSERT INTO sales_orders (customer_id, warehouse_id, status, total_amount, created_by, confirmed_at)
+       VALUES
+         ($1, $2, 'confirmed', 100, $4, NOW()),
+         ($1, $2, 'confirmed', 200, $5, NOW()),
+         ($1, $2, 'draft', 999, $4, NULL),
+         ($1, $2, 'cancelled', 888, $5, NOW()),
+         ($3, $2, 'confirmed', 50, $4, NOW()),
+         ($6, $2, 'confirmed', 150, $4, NOW()),
+         ($7, $2, 'draft', 400, $4, NULL),
+         ($7, $2, 'cancelled', 300, $5, NOW())
+       RETURNING id, customer_id, status, total_amount, created_by`,
+      [customers.shared.id, chattogram.id, customers.second.id, salesId, secondId, customers.third.id, customers.empty.id],
+    );
+    const rows = orderRows.rows;
+    const firstOrder = rows.find((row) => row.customer_id === customers.shared.id && row.created_by === salesId && row.status === 'confirmed');
+    const secondOrder = rows.find((row) => row.customer_id === customers.shared.id && row.created_by === secondId && row.status === 'confirmed');
+    await pool.query(
+      `INSERT INTO payments (order_id, customer_id, amount, method, received_by)
+       VALUES ($1, $2, 10, 'cash', $3), ($1, $2, 15, 'cash', $3)`,
+      [firstOrder.id, customers.shared.id, salesId],
+    );
+
+    const sharedForSales = await request(`/customers/${customers.shared.id}`, { token: tokens.sales });
+    assert.equal(sharedForSales.status, 200, JSON.stringify(sharedForSales.payload));
+    assert.equal(sharedForSales.data.outstanding, '275.00');
+    assert.equal(sharedForSales.data.my_outstanding, '75.00');
+    assert.equal(sharedForSales.data.available_credit, '-25.00');
+    const sharedForSecond = await request(`/customers/${customers.shared.id}`, { token: secondToken });
+    assert.equal(sharedForSecond.data.my_outstanding, '200.00');
+    const sharedForManager = await request(`/customers/${customers.shared.id}`, { token: tokens.manager });
+    assert.equal(sharedForManager.data.outstanding, '275.00');
+    assert.equal(sharedForManager.data.my_outstanding, '275.00');
+
+    const filtered = await request(`/customers?search=${encodeURIComponent(`Integration Dues ${suffix}`)}&has_dues=true`, { token: tokens.sales });
+    assert.equal(filtered.status, 200, JSON.stringify(filtered.payload));
+    assert.equal(filtered.data.total, 3);
+    assert.deepEqual(filtered.data.items.map((item) => item.my_outstanding).sort(), ['150.00', '50.00', '75.00']);
+    assert.ok(filtered.data.items.every((item) => item.id !== customers.empty.id));
+
+    const sortedFirst = await request(`/customers?search=${encodeURIComponent(`Integration Dues ${suffix}`)}&sort=dues&limit=2&page=1`, { token: tokens.sales });
+    const sortedSecond = await request(`/customers?search=${encodeURIComponent(`Integration Dues ${suffix}`)}&sort=dues&limit=2&page=2`, { token: tokens.sales });
+    assert.deepEqual(sortedFirst.data.items.map((item) => item.id), [customers.third.id, customers.shared.id]);
+    assert.deepEqual(sortedSecond.data.items.map((item) => item.id), [customers.second.id, customers.empty.id]);
+    assert.equal(sortedFirst.data.total, 4);
+    assert.equal(sortedSecond.data.total, 4);
+
+    const byName = await request(`/customers?search=${encodeURIComponent(`Integration Dues ${suffix} shared`)}`, { token: tokens.sales });
+    assert.equal(byName.data.total, 1);
+    assert.equal(byName.data.items[0].id, customers.shared.id);
+    const byPhone = await request(`/customers?search=${encodeURIComponent(customers.shared.phone)}`, { token: tokens.sales });
+    assert.equal(byPhone.data.total, 1);
+    assert.equal(byPhone.data.items[0].id, customers.shared.id);
+    for (const query of ['has_dues=maybe', 'sort=amount']) {
+      assert.equal((await request(`/customers?${query}`, { token: tokens.sales })).status, 400);
+    }
+    const listedShared = (await request(`/customers?search=${encodeURIComponent(`Integration Dues ${suffix} shared`)}`, { token: tokens.sales })).data.items[0];
+    assert.equal(listedShared.outstanding, sharedForSales.data.outstanding);
+    assert.equal(listedShared.my_outstanding, sharedForSales.data.my_outstanding);
+    assert.equal(listedShared.available_credit, sharedForSales.data.available_credit);
+  });
+
   await t.test('customer receipt allocates oldest-first and exact settlement clears open balances', async () => {
     const customer = await createCustomer(tokens.sales, 'Integration Receipt Allocation Customer', '1000000.00');
     const orders = [];

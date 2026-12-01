@@ -121,10 +121,9 @@ test('customer list clamps limit=1000 to 100 returned rows', async (t) => {
     const app = express();
     app.use(masterDataRoutes);
     setHandler((sql, params) => {
-      if (sql.startsWith('SELECT c.* FROM customers')) {
-        return { rows: Array.from({ length: params[1] }, (_, id) => ({ id: id + 1 })), rowCount: params[1] };
+      if (sql.startsWith('WITH order_payments AS')) {
+        return { rows: Array.from({ length: params[4] }, (_, id) => ({ id: id + 1, outstanding: '0.00', my_outstanding: '0.00', available_credit: '0.00', _total: 1000 })), rowCount: params[4] };
       }
-      if (sql.startsWith('SELECT COUNT(*)::int AS total FROM customers')) return { rows: [{ total: 1000 }], rowCount: 1 };
       throw new Error(`Unexpected query: ${sql}`);
     });
 
@@ -136,7 +135,7 @@ test('customer list clamps limit=1000 to 100 returned rows', async (t) => {
     assert.equal(response.status, 200);
     assert.equal(body.data.items.length, 100);
     assert.equal(body.data.limit, 100);
-    assert.equal(calls.find(({ sql }) => sql.startsWith('SELECT c.* FROM customers')).params[1], 100);
+    assert.equal(calls.find(({ sql }) => sql.startsWith('WITH order_payments AS')).params[4], 100);
     assert.equal(parsePagination(paginationSchema.parse({ limit: '1000' })).limit, 100);
   } finally {
     if (previousAuthenticate) require.cache[authenticatePath] = previousAuthenticate;
