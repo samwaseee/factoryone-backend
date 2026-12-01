@@ -21,10 +21,10 @@ async function createAdmin() {
        password_hash = EXCLUDED.password_hash,
        role = 'admin',
        is_active = TRUE
-     RETURNING id, email, role`,
+     RETURNING id, email, employee_id, role`,
     [email.split('@')[0], email, passwordHash],
   );
-  console.log(`Admin account ready: ${result.rows[0].email} (id ${result.rows[0].id})`);
+  console.log(`Admin account ready: ${result.rows[0].email} (${result.rows[0].employee_id}, id ${result.rows[0].id})`);
 }
 
 createAdmin()

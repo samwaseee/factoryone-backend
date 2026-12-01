@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
@@ -89,18 +90,106 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     server.once('listening', resolve);
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}/api/v1`;
-  async function request(route, { token, method = 'GET', body } = {}) {
+  async function request(route, { token, method = 'GET', body, headers: extraHeaders = {} } = {}) {
     const response = await fetch(`${baseUrl}${route}`, {
       method,
       headers: {
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...extraHeaders,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const payload = await response.json();
     return { status: response.status, payload, data: payload.data };
   }
+  await t.test('employee ID migration backfills by user ID and continues its sequence in an isolated schema', async () => {
+    const client = await pool.connect();
+    const schemaName = `employee_ids_${randomUUID().replace(/-/g, '')}`;
+    try {
+      await client.query(`CREATE SCHEMA "${schemaName}"`);
+      await client.query(`SET search_path TO "${schemaName}"`);
+      await client.query('CREATE TABLE users (id SERIAL PRIMARY KEY)');
+      await client.query('INSERT INTO users (id) VALUES (2), (7), (23)');
+      await client.query("SELECT setval(pg_get_serial_sequence('users', 'id'), 23)");
+      const migrationPath = path.join(__dirname, '..', '..', 'src', 'db', 'migrations', '009_employee_ids.sql');
+      const migrationSql = await fs.readFile(migrationPath, 'utf8');
+      await client.query(migrationSql);
+
+      const existingUsers = await client.query('SELECT id, employee_id FROM users ORDER BY id');
+      assert.deepEqual(existingUsers.rows, [
+        { id: 2, employee_id: 'EMP-0001' },
+        { id: 7, employee_id: 'EMP-0002' },
+        { id: 23, employee_id: 'EMP-0003' },
+      ]);
+      const insertedUser = await client.query('INSERT INTO users DEFAULT VALUES RETURNING id, employee_id');
+      assert.deepEqual(insertedUser.rows[0], { id: 24, employee_id: 'EMP-0004' });
+    } finally {
+      try {
+        await client.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      } finally {
+        try {
+          await client.query('RESET search_path');
+        } finally {
+          client.release();
+        }
+      }
+    }
+  });
+
+  await t.test('HTTP login accepts employee ID case variants and both email fields; /auth/me returns the same employee ID', async () => {
+    const user = await pool.query(
+      "SELECT employee_id, email FROM users WHERE email = 'sales_officer@factoryone.com'",
+    );
+    const employeeId = user.rows[0].employee_id;
+    const cases = [
+      { identifier: employeeId.toUpperCase() },
+      { identifier: employeeId.toLowerCase() },
+      { identifier: user.rows[0].email, header: 'identifier' },
+      { email: user.rows[0].email, header: 'legacy email' },
+    ];
+
+    for (const [index, loginBody] of cases.entries()) {
+      const { header, ...body } = loginBody;
+      const loginResult = await request('/auth/login', {
+        method: 'POST',
+        body: { ...body, password: integrationPassword },
+        headers: { 'x-forwarded-for': `192.0.2.${index + 1}` },
+      });
+      assert.equal(loginResult.status, 200, `${header || 'employee ID'} login: ${JSON.stringify(loginResult.payload)}`);
+      const profile = await request('/auth/me', { token: loginResult.data.token });
+      assert.equal(profile.status, 200, JSON.stringify(profile.payload));
+      assert.equal(profile.data.employee_id, employeeId);
+    }
+  });
+
+  await t.test('wrong password, unknown employee ID, and inactive user return the same login failure', async () => {
+    const user = await pool.query(
+      "SELECT id, employee_id FROM users WHERE email = 'sales_officer@factoryone.com'",
+    );
+    await pool.query('UPDATE users SET is_active = FALSE WHERE id = $1', [user.rows[0].id]);
+    try {
+      const cases = [
+        { identifier: user.rows[0].employee_id, password: 'wrong-password' },
+        { identifier: 'EMP-99999999', password: integrationPassword },
+        { identifier: user.rows[0].employee_id, password: integrationPassword },
+      ];
+      const failures = await Promise.all(cases.map((body, index) => request('/auth/login', {
+        method: 'POST',
+        body,
+        headers: { 'x-forwarded-for': `198.51.100.${index + 1}` },
+      })));
+      assert.deepEqual(failures.map((failure) => failure.status), [401, 401, 401]);
+      assert.deepEqual(failures.map((failure) => failure.payload.message), [
+        'Invalid email or password',
+        'Invalid email or password',
+        'Invalid email or password',
+      ]);
+    } finally {
+      await pool.query('UPDATE users SET is_active = TRUE WHERE id = $1', [user.rows[0].id]);
+    }
+  });
+
   async function login(email, role) {
     const result = await request('/auth/login', {
       method: 'POST', body: { email, password: integrationPassword },
@@ -109,6 +198,25 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(result.data.user.role, role);
     return result.data.token;
   }
+  const employeeIdUser = await pool.query(
+    "SELECT id, employee_id, email FROM users WHERE email = 'sales_officer@factoryone.com'",
+  );
+  assert.match(employeeIdUser.rows[0].employee_id, /^EMP-[0-9]{4,}$/);
+  const beforeNewUser = await pool.query('SELECT COUNT(*)::int AS count FROM users');
+  const newUser = await pool.query(
+    `INSERT INTO users (full_name, email, password_hash, role, is_active)
+     VALUES ('Employee ID Test', $1, $2, 'employee', TRUE) RETURNING id, employee_id`,
+    [`employee_id_${randomUUID()}@factoryone.com`, require('bcrypt').hashSync(integrationPassword, 10)],
+  );
+  assert.match(newUser.rows[0].employee_id, /^EMP-[0-9]{4,}$/);
+  assert.equal(Number(newUser.rows[0].employee_id.slice(4)), beforeNewUser.rows[0].count + 1);
+  assert.equal((await pool.query('SELECT COUNT(DISTINCT LOWER(employee_id))::int AS count FROM users')).rows[0].count,
+    (await pool.query('SELECT COUNT(*)::int AS count FROM users')).rows[0].count);
+  const backfill = await pool.query(
+    `SELECT id, employee_id, ROW_NUMBER() OVER (ORDER BY id)::int AS ordinal
+     FROM users ORDER BY id`,
+  );
+  assert.ok(backfill.rows.every((row) => row.employee_id === `EMP-${String(row.ordinal).padStart(4, '0')}`));
   async function getStock(token, warehouseId, productId) {
     const result = await request(`/stock?warehouse_id=${warehouseId}&product_id=${productId}`, { token });
     assert.equal(result.status, 200, JSON.stringify(result.payload));

@@ -27,6 +27,42 @@ const authenticate = require('../src/middleware/authenticate');
 const healthController = require('../src/controllers/health.controller');
 const { paginationSchema, parsePagination } = require('../src/utils/pagination');
 
+test('login accepts employee IDs and email identifiers while preserving identical failures', async () => {
+  const bcrypt = require('bcrypt');
+  const { login } = require('../src/services/auth.service');
+  const passwordHash = await bcrypt.hash('valid-password', 4);
+  const account = {
+    id: 12, full_name: 'Test Employee', email: 'worker@example.com', employee_id: 'EMP-0012',
+    password_hash: passwordHash, role: 'employee', is_active: true,
+    phone: null, designation: null, department_id: null, manager_id: null,
+  };
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'unit-test-jwt-secret';
+  setHandler((sql, [identifier]) => {
+    assert.match(sql, /LOWER\(u\.employee_id\)/);
+    const found = [account.email, account.employee_id, 'EMP-INACTIVE'].some((value) => value.toLowerCase() === identifier.toLowerCase());
+    return { rows: found ? [{ ...account, is_active: identifier === 'EMP-INACTIVE' ? false : account.is_active }] : [], rowCount: found ? 1 : 0 };
+  });
+  try {
+    for (const identifier of ['EMP-0012', 'emp-0012', 'WORKER@example.com']) {
+      const result = await login(identifier, 'valid-password');
+      assert.equal(result.user.employee_id, 'EMP-0012');
+      assert.ok(result.token);
+    }
+    const failures = await Promise.all([
+      login('EMP-0012', 'wrong-password'),
+      login('EMP-9999', 'valid-password'),
+      login('unknown@example.com', 'valid-password'),
+      login('EMP-INACTIVE', 'valid-password'),
+    ].map((promise) => promise.then(() => null, (error) => error)));
+    assert.ok(failures.every((error) => error?.status === 401));
+    assert.equal(new Set(failures.map((error) => error.message)).size, 1);
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
 function setHandler(fn) {
   calls.length = 0;
   handler = fn;

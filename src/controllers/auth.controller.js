@@ -5,7 +5,7 @@ const {
 } = require('../services/auth.service');
 
 async function login(req, res) {
-  const data = await loginUser(req.body.email, req.body.password);
+  const data = await loginUser(req.body.identifier || req.body.email, req.body.password);
   res.status(200).json({
     success: true,
     data,

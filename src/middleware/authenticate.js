@@ -42,7 +42,7 @@ const authenticate = asyncHandler(async (req, res, next) => {
   }
 
   const result = await pool.query(
-    `SELECT id, full_name, email, role, is_active, phone, designation, department_id, manager_id
+    `SELECT id, full_name, email, employee_id, role, is_active, phone, designation, department_id, manager_id
      FROM users
      WHERE id = $1`,
     [payload.id],
@@ -56,6 +56,7 @@ const authenticate = asyncHandler(async (req, res, next) => {
     id: user.id,
     name: user.full_name,
     email: user.email,
+    employee_id: user.employee_id,
     role: user.role,
     is_active: user.is_active,
     phone: user.phone,

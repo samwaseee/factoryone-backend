@@ -18,9 +18,11 @@ const loginRateLimit = rateLimit({
   message: { success: false, data: null, message: 'Too many login attempts; please try again later' },
 });
 const loginSchema = z.object({
-  email: z.string().trim().email().transform((email) => email.toLowerCase()),
+  identifier: z.string().trim().min(1).max(255).optional(),
+  email: z.string().trim().email().max(255).optional(),
   password: z.string().min(1),
-});
+}).refine((body) => body.identifier || body.email, { path: ['identifier'], message: 'Required' })
+  .transform((body) => ({ ...body, identifier: (body.identifier || body.email).trim() }));
 
 function validateLogin(req, res, next) {
   const result = loginSchema.safeParse(req.body);
@@ -37,7 +39,7 @@ function validateLogin(req, res, next) {
  * @swagger
  * /api/v1/auth/login:
  *   post:
- *     summary: Log in with email and password
+ *     summary: Log in with email or employee ID and password
  *     tags: [Authentication]
  *     requestBody:
  *       required: true
@@ -45,11 +47,17 @@ function validateLogin(req, res, next) {
  *         application/json:
  *           schema:
  *             type: object
- *             required: [email, password]
+ *             required: [password]
  *             properties:
  *               email:
  *                 type: string
  *                 format: email
+ *                 maxLength: 255
+ *                 description: Legacy email field; kept for installed apps.
+ *               identifier:
+ *                 type: string
+ *                 maxLength: 255
+ *                 description: Email address or employee ID (for example EMP-0001).
  *               password:
  *                 type: string
  *                 minLength: 1
