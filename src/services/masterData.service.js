@@ -1,21 +1,56 @@
 const { pool } = require('../db/pool');
 const { httpError } = require('./approval/approval.service');
 
-async function listCustomers({ page, limit, search }) {
+async function listCustomers({ page, limit, search, hasDues, sort }, actor) {
   const offset = (page - 1) * limit;
-  const values = [search ? `%${search}%` : null, limit, offset];
-  const [items, count] = await Promise.all([
-    pool.query(
-      `SELECT c.* FROM customers c
-       WHERE ($1::text IS NULL OR c.name ILIKE $1)
-       ORDER BY c.name, c.id LIMIT $2 OFFSET $3`, values,
-    ),
-    pool.query('SELECT COUNT(*)::int AS total FROM customers WHERE ($1::text IS NULL OR name ILIKE $1)', [values[0]]),
-  ]);
-  return { items: items.rows, page, limit, total: count.rows[0].total };
+  const term = search ? `%${search}%` : null;
+  const officerId = actor.role === 'sales_officer' ? actor.id : null;
+  const result = await pool.query(
+    `WITH order_payments AS (
+       SELECT order_id, COALESCE(SUM(amount), 0) AS paid FROM payments GROUP BY order_id
+     ), customer_balances AS (
+       SELECT o.customer_id,
+         COALESCE(SUM(o.total_amount - COALESCE(op.paid, 0)), 0) AS outstanding,
+         COALESCE(SUM(o.total_amount - COALESCE(op.paid, 0)) FILTER (WHERE $2::int IS NULL OR o.created_by = $2), 0) AS my_outstanding
+       FROM sales_orders o LEFT JOIN order_payments op ON op.order_id = o.id
+       WHERE o.status = 'confirmed' GROUP BY o.customer_id
+     ), filtered AS (
+       SELECT c.*, COALESCE(cb.outstanding, 0) AS outstanding,
+         CASE WHEN $2::int IS NULL THEN COALESCE(cb.outstanding, 0) ELSE COALESCE(cb.my_outstanding, 0) END AS my_outstanding
+       FROM customers c LEFT JOIN customer_balances cb ON cb.customer_id = c.id
+       WHERE ($1::text IS NULL OR c.name ILIKE $1 OR c.phone ILIKE $1)
+         AND (NOT $3::boolean OR (CASE WHEN $2::int IS NULL THEN COALESCE(cb.outstanding, 0) ELSE COALESCE(cb.my_outstanding, 0) END) > 0)
+     )
+     SELECT filtered.*, outstanding::numeric(14,2)::text AS outstanding,
+       my_outstanding::numeric(14,2)::text AS my_outstanding,
+       (credit_limit - outstanding)::numeric(14,2)::text AS available_credit,
+       COUNT(*) OVER()::int AS _total
+     FROM filtered
+     ORDER BY CASE WHEN $4::text = 'dues' THEN my_outstanding END DESC NULLS LAST,
+       CASE WHEN $4::text = 'name' THEN name END ASC NULLS LAST, name ASC, id ASC
+     LIMIT $5 OFFSET $6`, [term, officerId, Boolean(hasDues), sort || 'name', limit, offset],
+  );
+  const total = result.rows.length ? result.rows[0]._total : await countCustomers({ term, officerId, hasDues });
+  return { items: result.rows.map(({ _total, ...item }) => item), page, limit, total };
 }
 
-async function getCustomer(id) {
+async function countCustomers({ term, officerId, hasDues }) {
+  const result = await pool.query(
+    `WITH order_payments AS (SELECT order_id, SUM(amount) AS paid FROM payments GROUP BY order_id),
+     balances AS (SELECT o.customer_id,
+       SUM(o.total_amount - COALESCE(op.paid, 0)) AS outstanding,
+       SUM(o.total_amount - COALESCE(op.paid, 0)) FILTER (WHERE $2::int IS NULL OR o.created_by = $2) AS my_outstanding
+       FROM sales_orders o LEFT JOIN order_payments op ON op.order_id = o.id
+       WHERE o.status = 'confirmed' GROUP BY o.customer_id)
+     SELECT COUNT(*)::int AS total FROM customers c LEFT JOIN balances b ON b.customer_id = c.id
+     WHERE ($1::text IS NULL OR c.name ILIKE $1 OR c.phone ILIKE $1)
+       AND (NOT $3::boolean OR (CASE WHEN $2::int IS NULL THEN COALESCE(b.outstanding, 0) ELSE COALESCE(b.my_outstanding, 0) END) > 0)`,
+    [term, officerId, Boolean(hasDues)],
+  );
+  return result.rows[0].total;
+}
+
+async function getCustomer(id, actor) {
   const result = await pool.query(
     `WITH order_balances AS (
        SELECT o.id, o.customer_id, o.status, o.total_amount, COALESCE(SUM(p.amount), 0) AS paid
@@ -31,9 +66,14 @@ async function getCustomer(id) {
      SELECT c.*,
        COALESCE(ct.total_ordered, 0)::numeric(14,2)::text AS total_ordered,
        COALESCE(ct.total_paid, 0)::numeric(14,2)::text AS total_paid,
-       COALESCE(ct.outstanding, 0)::numeric(14,2)::text AS outstanding
+       COALESCE(ct.outstanding, 0)::numeric(14,2)::text AS outstanding,
+       CASE WHEN $2::int IS NULL THEN COALESCE(ct.outstanding, 0) ELSE COALESCE((
+         SELECT SUM(o.total_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id), 0))
+         FROM sales_orders o WHERE o.customer_id = c.id AND o.status = 'confirmed' AND o.created_by = $2
+       ), 0) END::numeric(14,2)::text AS my_outstanding,
+       (c.credit_limit - COALESCE(ct.outstanding, 0))::numeric(14,2)::text AS available_credit
      FROM customers c LEFT JOIN customer_totals ct ON ct.customer_id = c.id
-     WHERE c.id = $1`, [id],
+     WHERE c.id = $1`, [id, actor.role === 'sales_officer' ? actor.id : null],
   );
   if (!result.rowCount) throw httpError('Customer not found', 404);
   return result.rows[0];
