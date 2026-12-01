@@ -1,11 +1,22 @@
 const assert = require('node:assert/strict');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 require('dotenv').config();
 const integrationPassword = randomBytes(32).toString('base64url');
+
+function hashIdempotencyRequest(operation, resourceId, input) {
+  const resourceField = operation === 'customer_receipt' ? 'customer_id' : 'order_id';
+  const canonicalFields = { operation };
+  canonicalFields[resourceField] = Number(resourceId);
+  canonicalFields.amount = input.amount;
+  canonicalFields.method = input.method;
+  canonicalFields.reference = input.reference ?? null;
+  if (operation === 'customer_receipt') canonicalFields.note = input.note ?? null;
+  return createHash('sha256').update(JSON.stringify(canonicalFields)).digest('hex');
+}
 
 const testDatabaseUrl = process.env.DATABASE_URL_TEST;
 const configuredDatabaseUrl = process.env.DATABASE_URL;
@@ -737,6 +748,62 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.deepEqual(concurrent[0].data, concurrent[1].data);
     assert.deepEqual(await paymentState(concurrentOrder.id), { count: 1, paid: '12000.00', outstanding: '83000.00' });
 
+    const { order: competingOrder } = await confirmedOrder('different payload concurrency');
+    const competingRequestId = randomUUID();
+    const competingBodies = [
+      { amount: '10000.00', method: 'cash', request_id: competingRequestId },
+      { amount: '12000.00', method: 'cash', request_id: competingRequestId },
+    ];
+    const competingResults = await Promise.all(competingBodies.map((body) => request(
+      `/sales-orders/${competingOrder.id}/payments`,
+      { token: tokens.sales, method: 'POST', body },
+    )));
+    assert.deepEqual(competingResults.map((item) => item.status).sort(), [201, 409]);
+    assert.equal(
+      competingResults.find((item) => item.status === 409).payload.message,
+      'request_id already used for a different request',
+    );
+    const competingWinner = competingResults.find((item) => item.status === 201);
+    assert.deepEqual(await paymentState(competingOrder.id), {
+      count: 1,
+      paid: competingWinner.data.amount,
+      outstanding: (95000 - Number(competingWinner.data.amount)).toFixed(2),
+    });
+
+    const { order: incompleteOrder } = await confirmedOrder('incomplete idempotency response');
+    const incompleteRequestId = randomUUID();
+    const incompleteBody = { amount: '10000.00', method: 'cash', request_id: incompleteRequestId };
+    const salesUser = await pool.query(
+      'SELECT id FROM users WHERE email = $1',
+      ['sales_officer@factoryone.com'],
+    );
+    await pool.query(
+      `INSERT INTO idempotency_keys (user_id, request_id, request_hash, response)
+       VALUES ($1, $2, $3, NULL)`,
+      [
+        salesUser.rows[0].id,
+        incompleteRequestId,
+        hashIdempotencyRequest('order_payment', incompleteOrder.id, incompleteBody),
+      ],
+    );
+    const incompletePaymentBefore = await paymentState(incompleteOrder.id);
+    const incompletePayment = await request(
+      `/sales-orders/${incompleteOrder.id}/payments`,
+      { token: tokens.sales, method: 'POST', body: incompleteBody },
+    );
+    assert.equal(incompletePayment.status, 409);
+    assert.equal(
+      incompletePayment.payload.message,
+      'Idempotency key exists but has no completed response; manual reconciliation is required',
+    );
+    assert.deepEqual(await paymentState(incompleteOrder.id), incompletePaymentBefore);
+    const incompletePaymentKey = await pool.query(
+      'SELECT response FROM idempotency_keys WHERE user_id = $1 AND request_id = $2',
+      [salesUser.rows[0].id, incompleteRequestId],
+    );
+    assert.equal(incompletePaymentKey.rowCount, 1);
+    assert.equal(incompletePaymentKey.rows[0].response, null);
+
     const { order: conflictOrder } = await confirmedOrder('conflict');
     const conflictId = randomUUID();
     const conflictFirst = await request(`/sales-orders/${conflictOrder.id}/payments`, { token: tokens.sales, method: 'POST', body: { amount: '10000.00', method: 'cash', request_id: conflictId } });
@@ -800,6 +867,63 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.deepEqual(concurrent.map((item) => item.status), [201, 201]);
     assert.deepEqual(concurrent[0].data, concurrent[1].data);
     assert.deepEqual(await receiptState(concurrentCustomer.id), { receipts: 1, payments: 1, outstanding: '83000.00' });
+
+    const { customer: competingCustomer } = await customerWithOrder('different payload concurrency');
+    const competingRequestId = randomUUID();
+    const competingBodies = [
+      { amount: '10000.00', method: 'cash', request_id: competingRequestId },
+      { amount: '12000.00', method: 'cash', request_id: competingRequestId },
+    ];
+    const competingResults = await Promise.all(competingBodies.map((body) => createReceipt(
+      tokens.sales,
+      competingCustomer.id,
+      body,
+    )));
+    assert.deepEqual(competingResults.map((item) => item.status).sort(), [201, 409]);
+    assert.equal(
+      competingResults.find((item) => item.status === 409).payload.message,
+      'request_id already used for a different request',
+    );
+    const competingWinner = competingResults.find((item) => item.status === 201);
+    assert.deepEqual(await receiptState(competingCustomer.id), {
+      receipts: 1,
+      payments: 1,
+      outstanding: (95000 - Number(competingWinner.data.receipt.amount)).toFixed(2),
+    });
+
+    const { customer: incompleteCustomer } = await customerWithOrder('incomplete idempotency response');
+    const incompleteRequestId = randomUUID();
+    const incompleteBody = {
+      amount: '10000.00',
+      method: 'cash',
+      reference: 'INCOMPLETE-RESPONSE',
+      note: 'Must not be processed again',
+      request_id: incompleteRequestId,
+    };
+    const incompleteHash = hashIdempotencyRequest('customer_receipt', incompleteCustomer.id, incompleteBody);
+    const salesUser = await pool.query(
+      'SELECT id FROM users WHERE email = $1',
+      ['sales_officer@factoryone.com'],
+    );
+    await pool.query(
+      `INSERT INTO idempotency_keys (user_id, request_id, request_hash, response)
+       VALUES ($1, $2, $3, NULL)`,
+      [salesUser.rows[0].id, incompleteRequestId, incompleteHash],
+    );
+    const incompleteReceiptBefore = await receiptState(incompleteCustomer.id);
+    const incompleteReceipt = await createReceipt(tokens.sales, incompleteCustomer.id, incompleteBody);
+    assert.equal(incompleteReceipt.status, 409);
+    assert.equal(
+      incompleteReceipt.payload.message,
+      'Idempotency key exists but has no completed response; manual reconciliation is required',
+    );
+    assert.deepEqual(await receiptState(incompleteCustomer.id), incompleteReceiptBefore);
+    const incompleteReceiptKey = await pool.query(
+      'SELECT response FROM idempotency_keys WHERE user_id = $1 AND request_id = $2',
+      [salesUser.rows[0].id, incompleteRequestId],
+    );
+    assert.equal(incompleteReceiptKey.rowCount, 1);
+    assert.equal(incompleteReceiptKey.rows[0].response, null);
 
     const { customer: conflictCustomer } = await customerWithOrder('conflict');
     const conflictId = randomUUID();

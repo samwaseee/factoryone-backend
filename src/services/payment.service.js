@@ -76,6 +76,9 @@ async function reserveIdempotencyKey(client, userId, requestId, requestHash) {
   if (existing.rows[0].request_hash !== requestHash) {
     throw httpError('request_id already used for a different request', 409);
   }
+  if (existing.rows[0].response === null) {
+    throw httpError('Idempotency key exists but has no completed response; manual reconciliation is required', 409);
+  }
   return existing.rows[0].response;
 }
 
