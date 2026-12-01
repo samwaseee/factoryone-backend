@@ -1,9 +1,10 @@
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 require('dotenv').config();
+const integrationPassword = randomBytes(32).toString('base64url');
 
 const testDatabaseUrl = process.env.DATABASE_URL_TEST;
 const configuredDatabaseUrl = process.env.DATABASE_URL;
@@ -27,7 +28,7 @@ function runSeed() {
   const result = spawnSync(process.execPath, [seedPath], {
     cwd: path.join(__dirname, '..', '..'),
     encoding: 'utf8',
-    env: { ...process.env, DATABASE_URL: testDatabaseUrl, ALLOW_SEED: 'true' },
+    env: { ...process.env, DATABASE_URL: testDatabaseUrl, ALLOW_SEED: 'true', SEED_PASSWORD: integrationPassword },
     timeout: 120_000,
   });
   if (result.error) throw result.error;
@@ -72,6 +73,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   // Set the test-only URL before loading the app or pool modules.
   process.env.DATABASE_URL = testDatabaseUrl;
   process.env.ENABLE_DEMO_ACCOUNTS = 'true';
+  process.env.ENABLE_API_DOCS = 'true';
   runMigrations();
   runSeed();
 
@@ -101,7 +103,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   }
   async function login(email, role) {
     const result = await request('/auth/login', {
-      method: 'POST', body: { email, password: 'Demo@123' },
+      method: 'POST', body: { email, password: integrationPassword },
     });
     assert.equal(result.status, 200, `login for ${role}: ${JSON.stringify(result.payload)}`);
     assert.equal(result.data.user.role, role);
@@ -172,6 +174,36 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     else process.env.ENABLE_DEMO_ACCOUNTS = enabledFlag;
     assert.equal(accounts.status, 200);
     assert.deepEqual(accounts.data.map((account) => account.role).sort(), ['admin', 'manager', 'sales_officer', 'warehouse_officer']);
+  });
+
+  await t.test('all API routes except health, login, and demo accounts require authentication', async () => {
+    const origin = new URL(baseUrl).origin;
+    const specResponse = await fetch(`${origin}/api-docs.json`);
+    assert.equal(specResponse.status, 200);
+    const spec = await specResponse.json();
+    const methods = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
+    const exceptions = new Set(['/api/v1/health', '/api/v1/auth/login', '/api/v1/auth/demo-accounts']);
+    const routes = [{ path: '/api/v1/auth/me', method: 'get' }];
+    const knownRoutes = new Set(['GET /api/v1/auth/me']);
+    for (const [path, pathSpec] of Object.entries(spec.paths)) {
+      if (exceptions.has(path.replace(/\/$/, ''))) continue;
+      for (const method of Object.keys(pathSpec)) {
+        if (methods.has(method)) {
+          const key = `${method.toUpperCase()} ${path}`;
+          if (!knownRoutes.has(key)) {
+            routes.push({ path, method });
+            knownRoutes.add(key);
+          }
+        }
+      }
+    }
+    const failures = [];
+    for (const route of routes) {
+      const urlPath = route.path.replace(/\{[^}]+\}/g, '1');
+      const response = await fetch(`${origin}${urlPath}`, { method: route.method.toUpperCase() });
+      if (response.status !== 401) failures.push(`${route.method.toUpperCase()} ${route.path}: ${response.status}`);
+    }
+    assert.deepEqual(failures, [], `Routes that did not return 401 without a token:\n${failures.join('\n')}`);
   });
 
   await t.test('leave approval notifications identify the request type', async () => {
@@ -634,7 +666,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
        SELECT 'Integration Sales Officer 2', $1, password_hash, 'sales_officer', department_id
        FROM users WHERE email = 'sales_officer@factoryone.com' RETURNING id`, [email],
     );
-    const secondLogin = await request('/auth/login', { method: 'POST', body: { email, password: 'Demo@123' } });
+    const secondLogin = await request('/auth/login', { method: 'POST', body: { email, password: integrationPassword } });
     assert.equal(secondLogin.status, 200, JSON.stringify(secondLogin.payload));
     const secondToken = secondLogin.data.token;
     const officers = await pool.query(
@@ -1199,7 +1231,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
        RETURNING id`,
     );
     const warehouse2Login = await request('/auth/login', {
-      method: 'POST', body: { email: 'integration_warehouse2@factoryone.com', password: 'Demo@123' },
+      method: 'POST', body: { email: 'integration_warehouse2@factoryone.com', password: integrationPassword },
     });
     assert.equal(warehouse2Login.status, 200);
     const warehouse2Token = warehouse2Login.data.token;

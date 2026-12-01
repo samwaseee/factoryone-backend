@@ -692,4 +692,4 @@ Response:
 
 ## OpenAPI JSON
 
-`GET /api-docs.json` returns the generated OpenAPI 3.0 document used by the Swagger UI at `/api-docs`. It is public and has no query parameters or request body. It was verified with a real `200` response from the test app.
+When `ENABLE_API_DOCS=true`, `GET /api-docs.json` returns the generated OpenAPI 3.0 document used by `/api-docs`. Both documentation routes are disabled by default. The JSON route has no query parameters or request body.

@@ -16,14 +16,19 @@ cp .env.example .env
 
 Set `DATABASE_URL` in `.env` to a PostgreSQL database you can modify. Set `JWT_SECRET` to a long, private random value (at least 32 characters in production). The example config uses port `3000`, allows no browser origins by default, and keeps demo accounts disabled.
 
-Apply migrations and load the development dataset:
+Apply migrations:
 
 ```sh
 npm run db:migrate
-ALLOW_SEED=true npm run db:seed
 ```
 
-The seed command refuses to run unless `ALLOW_SEED=true`; it prints the target host/database and then resets the application tables and inserts demo users, products, warehouses, stock balances, and customers. Use it only with a development or dedicated test database.
+Configure ALLOW_SEED=true and a SEED_PASSWORD of at least 12 characters privately in the environment, then load the seed data:
+
+```sh
+npm run db:seed
+```
+
+The seed command requires ALLOW_SEED=true and a SEED_PASSWORD of at least 12 characters. It prints the target host/database, resets the application tables, and inserts demo users, products, warehouses, stock balances, and customers. It never prints the password. Use it only with a development or dedicated test database.
 
 Start the API:
 
@@ -31,7 +36,7 @@ Start the API:
 npm run dev
 ```
 
-The API listens on `http://localhost:3000`. Swagger UI is at `/api-docs`; its OpenAPI JSON is at `/api-docs.json`.
+Swagger UI and its OpenAPI JSON are disabled by default. Set `ENABLE_API_DOCS=true` to serve `/api-docs` and `/api-docs.json`.
 
 ### PostgreSQL SSL mode
 
@@ -51,7 +56,7 @@ postgresql://USER:PASSWORD@HOST/DATABASE?uselibpqcompat=true&sslmode=require
 
 ## Demo accounts
 
-`ENABLE_DEMO_ACCOUNTS` defaults to `false`; `GET /api/v1/auth/demo-accounts` then returns `404`. Set `ENABLE_DEMO_ACCOUNTS=true` only in environments where exposing demo account names is intended. The seeded password is `Demo@123` for each account:
+All seeded demo accounts use the password supplied through SEED_PASSWORD when seeding. Change an existing account password with `npm run set-password -- <email>`; the script confirms the database target and reads the new password without echoing it.
 
 | Role | Email |
 | --- | --- |
@@ -63,7 +68,7 @@ postgresql://USER:PASSWORD@HOST/DATABASE?uselibpqcompat=true&sslmode=require
 | HR officer | `hr_officer@factoryone.com` |
 | Transporter | `transporter@factoryone.com` |
 
-Log in at `POST /api/v1/auth/login` with `{"email":"sales_officer@factoryone.com","password":"Demo@123"}`. Use the returned `data.token` as `Authorization: Bearer <token>` on authenticated routes.
+Log in at `POST /api/v1/auth/login` with the SEED_PASSWORD value configured when seeding. Use the returned `data.token` as `Authorization: Bearer <token>` on authenticated routes.
 
 ## Sales and payments flow
 
@@ -119,10 +124,6 @@ Use build command `npm ci` and start command `npm start`. Run schema changes fro
 npm run migrate
 ```
 
-Create or rotate the admin account against the same URL by setting `ADMIN_EMAIL` and `ADMIN_PASSWORD` (at least 12 characters), then run:
-
-```sh
-npm run create-admin
-```
+Set ADMIN_EMAIL and ADMIN_PASSWORD (at least 12 characters) in the environment, then create the initial admin with `npm run create-admin`. To rotate an existing account password, use `npm run set-password -- <email>`.
 
 The `seed` command truncates application tables. It is never part of deployment or startup; only run it manually against a disposable database after setting `ALLOW_SEED=true`, and verify its printed target first.

@@ -3,7 +3,7 @@ require('dotenv').config();
 const bcrypt = require('bcrypt');
 const { pool } = require('./pool');
 
-const demoPassword = 'Demo@123';
+const seedPassword = process.env.SEED_PASSWORD;
 const demoUsers = [
   { fullName: 'Demo Manager', email: 'manager@factoryone.com', role: 'manager', department: 'Production' },
   { fullName: 'Demo Employee', email: 'employee@factoryone.com', role: 'employee', department: 'Production', manager: 'manager@factoryone.com' },
@@ -29,6 +29,9 @@ function describeTarget() {
 async function seed() {
   if (process.env.ALLOW_SEED !== 'true') {
     throw new Error('Refusing to seed: set ALLOW_SEED=true explicitly to allow truncating the target database.');
+  }
+  if (typeof seedPassword !== 'string' || seedPassword.length < 12) {
+    throw new Error('Refusing to seed: SEED_PASSWORD must be set to at least 12 characters.');
   }
   console.log(`Seed target: ${describeTarget()}`);
   const client = await pool.connect();
@@ -74,7 +77,7 @@ async function seed() {
       ['Morning', 'Evening', 'Night'],
     );
 
-    const passwordHash = await bcrypt.hash(demoPassword, 10);
+    const passwordHash = await bcrypt.hash(seedPassword, 10);
     for (const user of demoUsers) {
       await client.query(
         `INSERT INTO users (full_name, email, password_hash, role, department_id, manager_id)
@@ -150,10 +153,6 @@ async function seed() {
     );
 
     await client.query('COMMIT');
-    console.log('Seeded demo credentials (password: Demo@123):');
-    for (const user of demoUsers) {
-      console.log(`${user.role}: ${user.email} / ${demoPassword}`);
-    }
     console.log('Seeded inventory demo data: 2 warehouses, 5 products, 10 opening stock balances, and 6 customers.');
   } catch (error) {
     await client.query('ROLLBACK');

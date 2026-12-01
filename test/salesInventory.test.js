@@ -79,6 +79,32 @@ test('health endpoint returns liveness without querying the database', () => {
   assert.equal(calls.length, 0);
 });
 
+test('API documentation routes are disabled unless explicitly enabled', async (t) => {
+  const appPath = require.resolve('../src/app');
+  const previousApp = require.cache[appPath];
+  const routeCache = new Map(Object.entries(require.cache).filter(([filename]) => filename.replaceAll('\\', '/').includes('/src/routes/')));
+  const previousFlag = process.env.ENABLE_API_DOCS;
+  delete process.env.ENABLE_API_DOCS;
+  delete require.cache[appPath];
+  const app = require('../src/app');
+  const server = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    if (previousFlag === undefined) delete process.env.ENABLE_API_DOCS;
+    else process.env.ENABLE_API_DOCS = previousFlag;
+    for (const filename of Object.keys(require.cache)) {
+      if (filename.replaceAll('\\', '/').includes('/src/routes/')) delete require.cache[filename];
+    }
+    for (const [filename, module] of routeCache) require.cache[filename] = module;
+    delete require.cache[appPath];
+    if (previousApp) require.cache[appPath] = previousApp;
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(`${base}/api-docs`)).status, 404);
+  assert.equal((await fetch(`${base}/api-docs.json`)).status, 404);
+});
+
 test('authentication rejects non-HS256 and unsigned JWTs with 401', async () => {
   const originalSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = 'unit-test-jwt-secret';
