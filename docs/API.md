@@ -102,11 +102,11 @@ Warehouse officer response shape:
 
 - **Roles:** Public.
 - **Query:** None.
-- **Body:** `email` string (email address), `password` string.
+- **Body:** `identifier` string (email address or employee ID, up to 255 characters), `password` string. The legacy `email` string field (email address, up to 255 characters) remains supported for installed apps; send either `identifier` or `email`.
 - **Success:** `200`; errors: `400`, `401`.
 
 ```json
-{"success":true,"data":{"token":"<redacted captured test JWT>","user":{"id":5,"name":"Demo Sales Officer","email":"sales_officer@factoryone.com","role":"sales_officer","is_active":true,"phone":null,"designation":null,"department_id":2,"manager_id":null}},"message":"Login successful"}
+{"success":true,"data":{"token":"<redacted captured test JWT>","user":{"id":5,"employee_id":"EMP-0005","name":"Demo Sales Officer","email":"sales_officer@factoryone.com","role":"sales_officer","is_active":true,"phone":null,"designation":null,"department_id":2,"manager_id":null}},"message":"Login successful"}
 ```
 
 ### `GET /auth/me`
@@ -116,7 +116,7 @@ Warehouse officer response shape:
 - **Success:** `200`; errors: `401`, `404`.
 
 ```json
-{"success":true,"data":{"id":5,"name":"Demo Sales Officer","email":"sales_officer@factoryone.com","role":"sales_officer","is_active":true,"phone":null,"designation":null,"department_id":2,"manager_id":null,"department_name":"Logistics","manager_name":null},"message":"Profile retrieved successfully"}
+{"success":true,"data":{"id":5,"employee_id":"EMP-0005","name":"Demo Sales Officer","email":"sales_officer@factoryone.com","role":"sales_officer","is_active":true,"phone":null,"designation":null,"department_id":2,"manager_id":null,"department_name":"Logistics","manager_name":null},"message":"Profile retrieved successfully"}
 ```
 
 ### `GET /auth/demo-accounts`
@@ -126,7 +126,7 @@ Warehouse officer response shape:
 - **Success:** `200`; errors: `404` when disabled.
 
 ```json
-{"success":true,"data":[{"email":"admin@factoryone.com","name":"Demo Admin","role":"admin"},{"email":"manager@factoryone.com","name":"Demo Manager","role":"manager"},{"email":"sales_officer@factoryone.com","name":"Demo Sales Officer","role":"sales_officer"},{"email":"warehouse_officer@factoryone.com","name":"Demo Warehouse Officer","role":"warehouse_officer"}],"message":"Demo accounts retrieved successfully"}
+{"success":true,"data":[{"email":"admin@factoryone.com","employee_id":"EMP-0007","name":"Demo Admin","role":"admin"},{"email":"manager@factoryone.com","employee_id":"EMP-0001","name":"Demo Manager","role":"manager"},{"email":"sales_officer@factoryone.com","employee_id":"EMP-0005","name":"Demo Sales Officer","role":"sales_officer"},{"email":"warehouse_officer@factoryone.com","employee_id":"EMP-0004","name":"Demo Warehouse Officer","role":"warehouse_officer"}],"message":"Demo accounts retrieved successfully"}
 ```
 
 ## Customers

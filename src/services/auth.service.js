@@ -20,6 +20,7 @@ function getJwtSecret() {
 function toPublicUser(row) {
   return {
     id: row.id,
+    employee_id: row.employee_id,
     name: row.full_name,
     email: row.email,
     role: row.role,
@@ -37,12 +38,13 @@ function toPublicUser(row) {
   };
 }
 
-async function login(email, password) {
+async function login(identifier, password) {
   const result = await pool.query(
     `SELECT
        u.id,
        u.full_name,
        u.email,
+       u.employee_id,
        u.password_hash,
        u.role,
        u.is_active,
@@ -51,8 +53,10 @@ async function login(email, password) {
        u.department_id,
        u.manager_id
      FROM users u
-     WHERE u.email = $1`,
-    [email],
+     WHERE LOWER(u.email) = LOWER($1) OR LOWER(u.employee_id) = LOWER($1)
+     ORDER BY CASE WHEN LOWER(u.email) = LOWER($1) THEN 0 ELSE 1 END
+     LIMIT 1`,
+    [identifier],
   );
   const user = result.rows[0];
   if (!user || !user.is_active) {
@@ -79,6 +83,7 @@ async function getProfile(userId) {
        u.id,
        u.full_name,
        u.email,
+       u.employee_id,
        u.role,
        u.is_active,
        u.phone,
@@ -107,7 +112,7 @@ async function getDemoAccounts() {
   }
 
   const result = await pool.query(
-    `SELECT full_name, email, role
+    `SELECT full_name, email, employee_id, role
      FROM users
      WHERE role = ANY($1::user_role[]) AND is_active = TRUE
      ORDER BY email`,
@@ -116,6 +121,7 @@ async function getDemoAccounts() {
 
   return result.rows.map((user) => ({
     email: user.email,
+    employee_id: user.employee_id,
     name: user.full_name,
     role: user.role,
   }));

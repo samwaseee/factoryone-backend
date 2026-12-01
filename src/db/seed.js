@@ -67,6 +67,7 @@ async function seed() {
     await client.query('ALTER SEQUENCE sales_order_no_seq RESTART WITH 1');
     await client.query('ALTER SEQUENCE stock_transfer_no_seq RESTART WITH 1');
     await client.query('ALTER SEQUENCE payment_receipt_no_seq RESTART WITH 1');
+    await client.query('ALTER SEQUENCE users_employee_id_seq RESTART WITH 1');
 
     await client.query(
       'INSERT INTO departments (name) VALUES ($1), ($2)',
