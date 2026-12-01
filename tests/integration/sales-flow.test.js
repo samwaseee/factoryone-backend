@@ -260,7 +260,61 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     manager: await login('manager@factoryone.com', 'manager'),
     admin: await login('admin@factoryone.com', 'admin'),
     employee: await login('employee@factoryone.com', 'employee'),
+    hrOfficer: await login('hr_officer@factoryone.com', 'hr_officer'),
   };
+
+  await t.test('HR approvals stay assigned-user scoped and employees cannot view or decide HR approvals', async () => {
+    const users = await pool.query(
+      `SELECT id, email FROM users
+       WHERE email IN ('employee2@factoryone.com', 'employee3@factoryone.com', 'manager@factoryone.com', 'hr_officer@factoryone.com')`,
+    );
+    const userIds = Object.fromEntries(users.rows.map((user) => [user.email, user.id]));
+    const leaveRequests = await pool.query(
+      `INSERT INTO leave_requests (user_id, type, from_date, to_date, reason)
+       VALUES
+         ($1, 'annual', '2035-01-10', '2035-01-11', 'HR-scoped approval'),
+         ($2, 'annual', '2035-02-10', '2035-02-11', 'Manager-scoped approval')
+       RETURNING id, user_id`,
+      [userIds['employee2@factoryone.com'], userIds['employee3@factoryone.com']],
+    );
+    const hrApproval = await pool.query(
+      `INSERT INTO approval_requests (type, reference_id, requester_id, approver_id, status)
+       VALUES ('leave', $1, $2, $3, 'pending') RETURNING id`,
+      [
+        leaveRequests.rows[0].id,
+        userIds['employee2@factoryone.com'],
+        userIds['hr_officer@factoryone.com'],
+      ],
+    );
+    await pool.query(
+      `INSERT INTO approval_requests (type, reference_id, requester_id, approver_id, status)
+       VALUES ('leave', $1, $2, $3, 'pending')`,
+      [
+        leaveRequests.rows[1].id,
+        userIds['employee3@factoryone.com'],
+        userIds['manager@factoryone.com'],
+      ],
+    );
+
+    const hrPending = await request('/approvals/pending', { token: tokens.hrOfficer });
+    assert.equal(hrPending.status, 200, JSON.stringify(hrPending.payload));
+    assert.deepEqual(hrPending.data.map((approval) => approval.id), [hrApproval.rows[0].id]);
+
+    const employeePending = await request('/approvals/pending', { token: tokens.employee });
+    assert.equal(employeePending.status, 200, JSON.stringify(employeePending.payload));
+    assert.ok(employeePending.data.every((approval) => approval.id !== hrApproval.rows[0].id));
+    const employeeDetail = await request(`/approvals/${hrApproval.rows[0].id}`, { token: tokens.employee });
+    assert.equal(employeeDetail.status, 403);
+    const employeeDecision = await request(`/approvals/${hrApproval.rows[0].id}/decision`, {
+      token: tokens.employee, method: 'POST', body: { decision: 'approved' },
+    });
+    assert.equal(employeeDecision.status, 403);
+
+    const hrDecision = await request(`/approvals/${hrApproval.rows[0].id}/decision`, {
+      token: tokens.hrOfficer, method: 'POST', body: { decision: 'approved' },
+    });
+    assert.equal(hrDecision.status, 200, JSON.stringify(hrDecision.payload));
+  });
 
   await t.test('documentation endpoint and focused demo accounts are available', async () => {
     const openapiResponse = await fetch(`${new URL(baseUrl).origin}/api-docs.json`);
@@ -432,17 +486,50 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
 
   await t.test('dashboard summary is role-scoped and uses Dhaka day boundaries', async () => {
     const beforeAdmin = await request('/dashboard/summary', { token: tokens.admin });
+    const beforeManager = await request('/dashboard/summary', { token: tokens.manager });
     const beforeSales = await request('/dashboard/summary', { token: tokens.sales });
     const beforeWarehouse = await request('/dashboard/summary', { token: tokens.warehouse });
     assert.equal(beforeAdmin.status, 200, JSON.stringify(beforeAdmin.payload));
+    assert.equal(beforeManager.status, 200, JSON.stringify(beforeManager.payload));
     assert.equal(beforeSales.status, 200, JSON.stringify(beforeSales.payload));
     assert.equal(beforeWarehouse.status, 200, JSON.stringify(beforeWarehouse.payload));
+    assert.ok(beforeAdmin.data.sales && beforeAdmin.data.inventory && beforeAdmin.data.transfers);
+    assert.ok(beforeManager.data.sales && beforeManager.data.inventory && beforeManager.data.transfers);
+    assert.ok(beforeSales.data.sales && beforeSales.data.collections && beforeSales.data.receivables);
     assert.equal(beforeSales.data.inventory, null);
     assert.equal(beforeSales.data.transfers, null);
+    assert.ok(beforeWarehouse.data.inventory && beforeWarehouse.data.transfers);
     assert.equal(beforeWarehouse.data.sales, null);
     assert.equal(beforeWarehouse.data.collections, null);
     assert.equal(beforeWarehouse.data.receivables, null);
-    assert.equal((await request('/dashboard/summary', { token: tokens.employee })).status, 403);
+    const operationalQueries = [];
+    const originalPoolQuery = pool.query;
+    pool.query = function captureOperationalQueries(...args) {
+      const statement = typeof args[0] === 'string' ? args[0] : args[0] && args[0].text;
+      if (typeof statement === 'string') operationalQueries.push(statement);
+      return originalPoolQuery.apply(this, args);
+    };
+    let employeeSummary;
+    let hrSummary;
+    try {
+      employeeSummary = await request('/dashboard/summary', { token: tokens.employee });
+      hrSummary = await request('/dashboard/summary', { token: tokens.hrOfficer });
+    } finally {
+      pool.query = originalPoolQuery;
+    }
+    for (const [role, result] of [['employee', employeeSummary], ['hr_officer', hrSummary]]) {
+      assert.equal(result.status, 200, `${role}: ${JSON.stringify(result.payload)}`);
+      assert.equal(result.payload.success, true);
+      assert.ok(result.data.as_of && Number.isFinite(Date.parse(result.data.as_of)));
+      for (const section of ['sales', 'collections', 'receivables', 'inventory', 'transfers']) {
+        assert.equal(result.data[section], null, `${role} must not receive ${section} metrics`);
+      }
+    }
+    assert.equal(
+      operationalQueries.some((statement) => /\b(sales_orders|payments|warehouse_stock|stock_transfers)\b/i.test(statement)),
+      false,
+      'Employee and HR Officer summaries must not execute sales or warehouse data queries',
+    );
     const dhakaDate = await pool.query("SELECT EXTRACT(DAY FROM NOW() AT TIME ZONE 'Asia/Dhaka')::int AS day");
     const isFirstDhakaDay = dhakaDate.rows[0].day === 1;
 
@@ -476,6 +563,10 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     const afterSales = await request('/dashboard/summary', { token: tokens.sales });
     const afterManager = await request('/dashboard/summary', { token: tokens.manager });
     const afterWarehouse = await request('/dashboard/summary', { token: tokens.warehouse });
+    assert.ok(afterAdmin.data.sales && afterAdmin.data.inventory && afterAdmin.data.transfers);
+    assert.ok(afterManager.data.sales && afterManager.data.inventory && afterManager.data.transfers);
+    assert.ok(afterSales.data.sales && afterSales.data.collections && afterSales.data.receivables);
+    assert.ok(afterWarehouse.data.inventory && afterWarehouse.data.transfers);
     assert.equal(afterAdmin.data.sales.today_orders - beforeAdmin.data.sales.today_orders, 2);
     assert.equal(afterAdmin.data.sales.month_orders - beforeAdmin.data.sales.month_orders, isFirstDhakaDay ? 2 : 3);
     assert.equal(afterSales.data.sales.today_orders - beforeSales.data.sales.today_orders, 1);

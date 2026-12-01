@@ -17,6 +17,6 @@ const router = express.Router();
  *       401: { description: Authentication required }
  *       403: { description: Forbidden }
  */
-router.get('/summary', authenticate, authorize('admin', 'manager', 'sales_officer', 'warehouse_officer'), asyncHandler(controller.summary));
+router.get('/summary', authenticate, authorize('admin', 'manager', 'sales_officer', 'warehouse_officer', 'employee', 'hr_officer'), asyncHandler(controller.summary));
 
 module.exports = router;
