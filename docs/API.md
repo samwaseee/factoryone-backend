@@ -436,12 +436,13 @@ Response:
 
 ### `GET /sales-orders`
 
-- **Query:** optional `status` (`draft`, `confirmed`, `cancelled`), `customer_id` positive integer, `mine` (`true` or `false`), `page`, `limit`.
+- **Query:** optional `status` (`draft`, `confirmed`, `cancelled`), `customer_id` positive integer, `mine` (`true` or `false`), `search` (case-insensitive substring of order number or customer name), `payment` (`unpaid`, `paid`, or `all`; defaults to `all`), `page`, `limit`. `unpaid` returns confirmed orders with an outstanding balance greater than zero; `paid` returns confirmed orders with no outstanding balance. Filters are applied before pagination, and `total` is the count after all filters. Sales officers only see their own orders.
+- Each list item includes `total_amount`, `paid_amount`, and `outstanding_amount` as two-decimal strings. Payment totals aggregate all payments per order.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
 
 ```json
-{"success":true,"data":{"items":[{"id":1,"order_no":"SO-000001","customer_id":7,"warehouse_id":1,"status":"draft","total_amount":"190000.00","note":"API documentation example order","created_by":5,"created_at":"2026-11-28T05:30:48.123Z","confirmed_at":null,"cancelled_at":null,"customer_name":"API Example Customer","warehouse_name":"Chattogram Main Warehouse"}],"page":1,"limit":20,"total":1},"message":"Sales orders retrieved successfully"}
+{"success":true,"data":{"items":[{"id":1,"order_no":"SO-000001","customer_id":7,"warehouse_id":1,"status":"draft","total_amount":"190000.00","note":"API documentation example order","created_by":5,"created_at":"2026-11-28T05:30:48.123Z","confirmed_at":null,"cancelled_at":null,"customer_name":"API Example Customer","warehouse_name":"Chattogram Main Warehouse","paid_amount":"0.00","outstanding_amount":"190000.00"}],"page":1,"limit":20,"total":1},"message":"Sales orders retrieved successfully"}
 ```
 
 ### `GET /sales-orders/:id`

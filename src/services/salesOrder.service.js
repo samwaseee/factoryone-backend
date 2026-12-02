@@ -31,22 +31,47 @@ async function create({ customer_id, warehouse_id, items, note }, actor) {
   });
 }
 
-async function list({ page, limit, status, customerId, mine, actor }) {
+async function list({ page, limit, status, customerId, mine, search, payment, actor }) {
   const offset = (page - 1) * limit;
   const ownerId = actor.role === 'sales_officer' || mine ? actor.id : null;
-  const values = [status ?? null, customerId ?? null, ownerId, limit, offset];
+  const values = [status ?? null, customerId ?? null, ownerId, search ?? null, payment ?? 'all', limit, offset];
   const [items, count] = await Promise.all([
     pool.query(
-      `SELECT o.*, c.name AS customer_name, w.name AS warehouse_name
+      `WITH order_payments AS (
+         SELECT order_id, SUM(amount) AS paid_amount
+         FROM payments
+         GROUP BY order_id
+       )
+       SELECT o.*, o.total_amount::numeric(14,2)::text AS total_amount,
+         c.name AS customer_name, w.name AS warehouse_name,
+         COALESCE(op.paid_amount, 0)::numeric(14,2)::text AS paid_amount,
+         (o.total_amount - COALESCE(op.paid_amount, 0))::numeric(14,2)::text AS outstanding_amount
        FROM sales_orders o JOIN customers c ON c.id = o.customer_id JOIN warehouses w ON w.id = o.warehouse_id
+       LEFT JOIN order_payments op ON op.order_id = o.id
        WHERE ($1::sales_order_status IS NULL OR o.status = $1)
          AND ($2::int IS NULL OR o.customer_id = $2) AND ($3::int IS NULL OR o.created_by = $3)
-       ORDER BY o.created_at DESC, o.id DESC LIMIT $4 OFFSET $5`, values,
+         AND ($4::text IS NULL OR o.order_no ILIKE '%' || $4 || '%' OR c.name ILIKE '%' || $4 || '%')
+         AND ($5::text = 'all'
+           OR ($5 = 'unpaid' AND o.status = 'confirmed' AND o.total_amount - COALESCE(op.paid_amount, 0) > 0)
+           OR ($5 = 'paid' AND o.status = 'confirmed' AND o.total_amount - COALESCE(op.paid_amount, 0) = 0))
+       ORDER BY o.created_at DESC, o.id DESC LIMIT $6 OFFSET $7`, values,
     ),
     pool.query(
-      `SELECT COUNT(*)::int AS total FROM sales_orders o
+      `WITH order_payments AS (
+         SELECT order_id, SUM(amount) AS paid_amount
+         FROM payments
+         GROUP BY order_id
+       )
+       SELECT COUNT(*)::int AS total FROM sales_orders o
+       JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN order_payments op ON op.order_id = o.id
        WHERE ($1::sales_order_status IS NULL OR o.status = $1)
-         AND ($2::int IS NULL OR o.customer_id = $2) AND ($3::int IS NULL OR o.created_by = $3)`, values.slice(0, 3),
+         AND ($2::int IS NULL OR o.customer_id = $2) AND ($3::int IS NULL OR o.created_by = $3)
+         AND ($4::text IS NULL OR o.order_no ILIKE '%' || $4 || '%' OR c.name ILIKE '%' || $4 || '%')
+         AND ($5::text = 'all'
+           OR ($5 = 'unpaid' AND o.status = 'confirmed' AND o.total_amount - COALESCE(op.paid_amount, 0) > 0)
+           OR ($5 = 'paid' AND o.status = 'confirmed' AND o.total_amount - COALESCE(op.paid_amount, 0) = 0))`,
+      values.slice(0, 5),
     ),
   ]);
   return { items: items.rows, page, limit, total: count.rows[0].total };

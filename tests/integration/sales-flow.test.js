@@ -274,6 +274,114 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     hrOfficer: await login('hr_officer@factoryone.com', 'hr_officer'),
   };
 
+  await t.test('sales order search and payment filters aggregate totals before pagination and stay role-scoped', async () => {
+    const tag = randomUUID();
+    const customer = await createCustomer(tokens.sales, `Order list filters ${tag}`, '1000000.00');
+    const users = await pool.query(
+      `SELECT id, email FROM users
+       WHERE email IN ('sales_officer@factoryone.com', 'manager@factoryone.com')`,
+    );
+    const warehouse = await pool.query(
+      "SELECT id FROM warehouses WHERE name = 'Chattogram Main Warehouse'",
+    );
+    const userIds = Object.fromEntries(users.rows.map((user) => [user.email, user.id]));
+
+    async function addOrder(totalAmount, createdBy, status = 'confirmed') {
+      const result = await pool.query(
+        `INSERT INTO sales_orders (customer_id, warehouse_id, status, total_amount, created_by, confirmed_at)
+         VALUES ($1, $2, $3, $4, $5, CASE WHEN $3::sales_order_status = 'confirmed' THEN NOW() END)
+         RETURNING id, order_no`,
+        [customer.id, warehouse.rows[0].id, status, totalAmount, createdBy],
+      );
+      return result.rows[0];
+    }
+
+    async function addPayments(order, amounts, receivedBy) {
+      for (const amount of amounts) {
+        await pool.query(
+          `INSERT INTO payments (order_id, customer_id, amount, method, received_by)
+           VALUES ($1, $2, $3, 'cash', $4)`,
+          [order.id, customer.id, amount, receivedBy],
+        );
+      }
+    }
+
+    const partialOrder = await addOrder('100.00', userIds['sales_officer@factoryone.com']);
+    const unpaidOrder = await addOrder('50.00', userIds['sales_officer@factoryone.com']);
+    const paidOrderOne = await addOrder('40.00', userIds['sales_officer@factoryone.com']);
+    const paidOrderTwo = await addOrder('30.00', userIds['sales_officer@factoryone.com']);
+    await addOrder('99.00', userIds['sales_officer@factoryone.com'], 'draft');
+    const managerOrder = await addOrder('70.00', userIds['manager@factoryone.com']);
+    await addPayments(partialOrder, ['10.00', '15.00'], userIds['sales_officer@factoryone.com']);
+    await addPayments(paidOrderOne, ['20.00', '20.00'], userIds['sales_officer@factoryone.com']);
+    await addPayments(paidOrderTwo, ['10.00', '20.00'], userIds['sales_officer@factoryone.com']);
+    await addPayments(managerOrder, ['5.00'], userIds['manager@factoryone.com']);
+
+    const byOrderNumber = await request(
+      `/sales-orders?${new URLSearchParams({ search: partialOrder.order_no })}`,
+      { token: tokens.sales },
+    );
+    assert.equal(byOrderNumber.status, 200, JSON.stringify(byOrderNumber.payload));
+    assert.equal(byOrderNumber.data.total, 1);
+    assert.equal(byOrderNumber.data.items[0].id, partialOrder.id);
+
+    const byCustomer = await request(
+      `/sales-orders?${new URLSearchParams({ search: customer.name })}`,
+      { token: tokens.sales },
+    );
+    assert.equal(byCustomer.status, 200, JSON.stringify(byCustomer.payload));
+    assert.equal(byCustomer.data.total, 5);
+    assert.ok(byCustomer.data.items.every((order) => order.customer_name === customer.name));
+    assert.ok(byCustomer.data.items.every((order) => order.created_by === userIds['sales_officer@factoryone.com']));
+
+    async function getPage(token, payment, page) {
+      const query = new URLSearchParams({ search: customer.name, payment, page: String(page), limit: '1' });
+      return request(`/sales-orders?${query}`, { token });
+    }
+
+    const unpaidPageOne = await getPage(tokens.sales, 'unpaid', 1);
+    const unpaidPageTwo = await getPage(tokens.sales, 'unpaid', 2);
+    assert.equal(unpaidPageOne.status, 200, JSON.stringify(unpaidPageOne.payload));
+    assert.equal(unpaidPageOne.data.total, 2);
+    assert.equal(unpaidPageTwo.data.total, 2);
+    assert.notEqual(unpaidPageOne.data.items[0].id, unpaidPageTwo.data.items[0].id);
+
+    const paidPageOne = await getPage(tokens.sales, 'paid', 1);
+    const paidPageTwo = await getPage(tokens.sales, 'paid', 2);
+    assert.equal(paidPageOne.data.total, 2);
+    assert.equal(paidPageTwo.data.total, 2);
+    assert.notEqual(paidPageOne.data.items[0].id, paidPageTwo.data.items[0].id);
+    assert.ok([paidOrderOne.id, paidOrderTwo.id].includes(paidPageOne.data.items[0].id));
+    assert.equal(paidPageOne.data.items[0].outstanding_amount, '0.00');
+
+    const partial = byOrderNumber.data.items[0];
+    assert.equal(partial.total_amount, '100.00');
+    assert.equal(partial.paid_amount, '25.00');
+    assert.equal(partial.outstanding_amount, '75.00');
+    for (const order of [...byCustomer.data.items, ...unpaidPageOne.data.items, ...paidPageOne.data.items]) {
+      assert.match(order.total_amount, /^\d+\.\d{2}$/);
+      assert.match(order.paid_amount, /^\d+\.\d{2}$/);
+      assert.match(order.outstanding_amount, /^\d+\.\d{2}$/);
+    }
+
+    const managerUnpaidOne = await getPage(tokens.manager, 'unpaid', 1);
+    const managerUnpaidTwo = await getPage(tokens.manager, 'unpaid', 2);
+    const managerUnpaidThree = await getPage(tokens.manager, 'unpaid', 3);
+    assert.equal(managerUnpaidOne.data.total, 3);
+    assert.equal(managerUnpaidTwo.data.total, 3);
+    assert.equal(managerUnpaidThree.data.total, 3);
+    assert.ok([
+      managerUnpaidOne.data.items[0].id,
+      managerUnpaidTwo.data.items[0].id,
+      managerUnpaidThree.data.items[0].id,
+    ].includes(managerOrder.id));
+
+    const invalidPayment = await request('/sales-orders?payment=partially-paid', { token: tokens.sales });
+    assert.equal(invalidPayment.status, 400);
+    const invalidSearch = await request('/sales-orders?search=first&search=second', { token: tokens.sales });
+    assert.equal(invalidSearch.status, 400);
+  });
+
   await t.test('HR approvals stay assigned-user scoped and employees cannot view or decide HR approvals', async () => {
     const users = await pool.query(
       `SELECT id, email FROM users
