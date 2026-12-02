@@ -29,7 +29,8 @@ const createSchema = z.object({
 });
 const orderQuerySchema = paginationSchema.extend({
   status: z.enum(['draft', 'confirmed', 'cancelled']).optional(), customer_id: z.coerce.number().int().positive().optional(),
-  mine: z.enum(['true', 'false']).optional(),
+  mine: z.enum(['true', 'false']).optional(), search: z.string().trim().optional(),
+  payment: z.enum(['unpaid', 'paid', 'all']).optional().default('all'),
 });
 function validateId(req, res, next) {
   const parsed = idSchema.safeParse(req.params);
@@ -40,7 +41,14 @@ function validateId(req, res, next) {
 function validateOrderQuery(req, res, next) {
   const parsed = orderQuerySchema.safeParse(req.query);
   if (!parsed.success) return next(Object.assign(new Error('Invalid sales order filters'), { status: 400 }));
-  req.orderFilters = { ...parsePagination(parsed.data), status: parsed.data.status ?? null, customerId: parsed.data.customer_id ?? null, mine: parsed.data.mine === 'true' };
+  req.orderFilters = {
+    ...parsePagination(parsed.data),
+    status: parsed.data.status ?? null,
+    customerId: parsed.data.customer_id ?? null,
+    mine: parsed.data.mine === 'true',
+    search: parsed.data.search,
+    payment: parsed.data.payment,
+  };
   return next();
 }
 
@@ -68,7 +76,7 @@ router.post('/', authenticate, authorize('sales_officer', 'manager', 'admin'), v
  *     summary: List sales orders
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
- *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: status, schema: { type: string, enum: [draft, confirmed, cancelled] } }, { in: query, name: customer_id, schema: { type: integer } }, { in: query, name: mine, schema: { type: boolean } }]
+ *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: status, schema: { type: string, enum: [draft, confirmed, cancelled] } }, { in: query, name: customer_id, schema: { type: integer } }, { in: query, name: mine, schema: { type: boolean } }, { in: query, name: search, description: Matches order number or customer name (case-insensitive substring)., schema: { type: string } }, { in: query, name: payment, description: Filter confirmed orders by outstanding balance., schema: { type: string, enum: [unpaid, paid, all], default: all } }]
  *     responses:
  *       200: { description: Sales orders retrieved }
  *       403: { description: Forbidden }
