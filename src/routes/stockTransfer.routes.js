@@ -46,6 +46,7 @@ function validateId(req, res, next) {
  * /api/v1/stock-transfers:
  *   post:
  *     summary: Submit a stock transfer for approval
+ *     description: Available only to warehouse_officer.
  *     tags: [Stock Transfers]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -67,12 +68,13 @@ function validateId(req, res, next) {
  *       404: { description: Warehouse or product not found }
  *       409: { description: Inactive warehouse or product, or insufficient source stock with a shortages array }
  */
-router.post('/', authenticate, authorize('warehouse_officer', 'admin'), validateBody, asyncHandler(controller.create));
+router.post('/', authenticate, authorize('warehouse_officer'), validateBody, asyncHandler(controller.create));
 
 /** @swagger
  * /api/v1/stock-transfers:
  *   get:
  *     summary: List stock transfers
+ *     description: Available to warehouse_officer, manager, and admin. Warehouse officers see only their own transfers.
  *     tags: [Stock Transfers]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -89,6 +91,7 @@ router.get('/', authenticate, authorize('warehouse_officer', 'manager', 'admin')
  * /api/v1/stock-transfers/{id}:
  *   get:
  *     summary: Get a stock transfer, its items, and approval history
+ *     description: Available to warehouse_officer, manager, and admin. Warehouse officers can view only their own transfers.
  *     tags: [Stock Transfers]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]

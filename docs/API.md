@@ -131,10 +131,11 @@ Warehouse officer response shape:
 
 ## Customers
 
-Customer reads and writes are available to `sales_officer`, `manager`, and `admin`. Customer credit values are decimal strings.
+Customer reads are available to `sales_officer`, `manager`, and `admin`; customer writes are available to `sales_officer` and `manager` only. Customer credit values are decimal strings.
 
 ### `GET /customers`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Query:** `page` integer, `limit` integer, `search` string (matches customer name; all optional).
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
@@ -145,6 +146,7 @@ Customer reads and writes are available to `sales_officer`, `manager`, and `admi
 
 ### `POST /customers`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Body:** `name` string required; `phone` string, `address` string, `credit_limit` decimal string optional (defaults to `"0"`).
 - **Success:** `201`; errors: `400`, `401`, `403`.
 
@@ -162,6 +164,7 @@ Response:
 
 ### `GET /customers/:id`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Path:** `id` positive integer.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`.
@@ -173,6 +176,7 @@ Response:
 
 ### `PATCH /customers/:id`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Path:** `id` positive integer.
 - **Body:** Any non-empty subset of `name` string, `phone` string, `address` string, `credit_limit` decimal string, `is_active` boolean.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`.
@@ -271,10 +275,11 @@ Response:
 
 ## Stock
 
-`warehouse_officer`, `manager`, and `admin` can read stock; `warehouse_officer` and `admin` can receive stock. Quantities are decimal strings in tonnes (or the product's configured unit).
+`warehouse_officer`, `manager`, and `admin` can read stock; only `warehouse_officer` can receive or adjust stock. Quantities are decimal strings in tonnes (or the product's configured unit).
 
 ### `GET /stock`
 
+- **Roles:** `warehouse_officer`, `manager`, `admin`.
 - **Query:** optional `warehouse_id` and `product_id` positive integers; `page` and `limit` integers.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
@@ -297,6 +302,7 @@ Response:
 
 ### `GET /stock/movements`
 
+- **Roles:** `warehouse_officer`, `manager`, `admin`.
 - **Query:** optional `warehouse_id` and `product_id` positive integers; `page` and `limit` integers. Results are newest first.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
@@ -307,7 +313,7 @@ Response:
 
 ### `POST /stock/in`
 
-- **Roles:** `warehouse_officer`, `admin`.
+- **Roles:** `warehouse_officer`.
 - **Body:** `warehouse_id` integer, `product_id` integer, `quantity` positive decimal string required; `note` string optional.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive product or warehouse).
 
@@ -325,7 +331,7 @@ Response:
 
 ### `POST /stock/adjustments`
 
-- **Roles:** `warehouse_officer`, `admin`.
+- **Roles:** `warehouse_officer`.
 - **Body:** `warehouse_id` and `product_id` positive integers, `quantity_change` a non-zero signed decimal string with up to three fractional digits, and required `reason` string of at least three characters.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive product/warehouse or the resulting balance would be negative).
 - The balance, `adjustment` stock movement, and audit log are written in one transaction. A missing balance row starts at zero for positive adjustments.
@@ -344,10 +350,11 @@ Response:
 
 ## Stock transfers
 
-`warehouse_officer` and `admin` can submit transfers. Submission rejects any item that exceeds the current source-warehouse balance with `409` and a `data.shortages` array; no transfer or item rows are created. A valid submission creates a pending approval request and notifies an active manager with the fewest pending approvals; an active admin is selected if no manager is available. Warehouse officers can list and view only their own transfers; managers and admins can view all. Inventory is not reserved when a transfer is submitted, so stock is checked again at approval time with row locks.
+Only `warehouse_officer` can submit transfers. Submission rejects any item that exceeds the current source-warehouse balance with `409` and a `data.shortages` array; no transfer or item rows are created. A valid submission creates a pending approval request and notifies an active manager with the fewest pending approvals; an active admin is selected if no manager is available. Warehouse officers can list and view only their own transfers; managers and admins can view all. Inventory is not reserved when a transfer is submitted, so stock is checked again at approval time with row locks.
 
 ### `POST /stock-transfers`
 
+- **Roles:** `warehouse_officer`.
 - **Body:** `from_warehouse_id` and `to_warehouse_id` positive integers, which must differ; `items` is a non-empty array of unique `{ product_id, quantity }` entries; `quantity` is a positive decimal string with up to three fractional digits; optional `note` string.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`, `409` (inactive warehouse or product).
 
@@ -415,10 +422,11 @@ If approval finds a shortage, the transfer and approval remain pending and no st
 
 ## Sales orders
 
-`sales_officer`, `manager`, and `admin` can create, read, confirm, and cancel orders. A sales officer can see only orders they created; managers/admins can read all, or use `mine=true`. Item prices are read from products when the draft is created. Quantities and money are decimal strings.
+`sales_officer` and `manager` can create, confirm, and cancel orders. `sales_officer`, `manager`, and `admin` can read orders. A sales officer can see only orders they created; managers/admins can read all, or use `mine=true`. Item prices are read from products when the draft is created. Quantities and money are decimal strings.
 
 ### `POST /sales-orders`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Body:** `customer_id` integer, `warehouse_id` integer, `items` non-empty array of `{ product_id: integer, quantity: decimal string }`; optional `note` string. Product IDs must be unique within the order. The client cannot provide prices or totals.
 - **Success:** `201`; errors: `400`, `401`, `403`, `404`.
 
@@ -436,6 +444,7 @@ Response:
 
 ### `GET /sales-orders`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Query:** optional `status` (`draft`, `confirmed`, `cancelled`), `customer_id` positive integer, `mine` (`true` or `false`), `search` (case-insensitive substring of order number or customer name), `payment` (`unpaid`, `paid`, or `all`; defaults to `all`), `page`, `limit`. `unpaid` returns confirmed orders with an outstanding balance greater than zero; `paid` returns confirmed orders with no outstanding balance. Filters are applied before pagination, and `total` is the count after all filters. Sales officers only see their own orders.
 - Each list item includes `total_amount`, `paid_amount`, and `outstanding_amount` as two-decimal strings. Payment totals aggregate all payments per order.
 - **Body:** None.
@@ -447,6 +456,7 @@ Response:
 
 ### `GET /sales-orders/:id`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Path:** `id` positive integer.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`.
@@ -457,6 +467,7 @@ Response:
 
 ### `POST /sales-orders/:id/confirm`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Path:** `id` positive integer.
 - **Body:** Optional. Omit it or send `{}` to confirm without an initial payment. Optional `initial_payment` has a positive `amount` as either a decimal string (up to two decimal places) or a JSON number (up to two decimal places; converted to a decimal string), required `method` (`cash`, `bank`, or `mobile`), and optional `reference` string.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (insufficient stock, credit limit, initial payment above the order total, or non-draft order). Credit is checked against the order total less the initial payment. Confirmation, stock deduction, and initial payment are committed in one transaction.
@@ -475,6 +486,7 @@ Response:
 
 ### `POST /sales-orders/:id/cancel`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Path:** `id` positive integer.
 - **Body:** Empty; no fields are required.
 - **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (already cancelled or a confirmed order has payments).
@@ -485,10 +497,11 @@ Response:
 
 ## Payments and customer ledger
 
-`sales_officer`, `manager`, and `admin` can manage/read payments. Sales officers see payments for their own orders.
+`sales_officer` and `manager` can record payments and receipts. `sales_officer`, `manager`, and `admin` can read payments. Sales officers see payments for their own orders.
 
 ### `POST /sales-orders/:id/payments`
 
+- **Roles:** `sales_officer`, `manager`.
 - **Path:** `id` positive integer.
 - **Body:** `amount` positive decimal string required; `method` is `cash`, `bank`, or `mobile` (defaults to `cash`); optional `reference` string and optional `request_id` UUID.
 - When `request_id` is supplied, repeating the same request as the same user returns the original response without writing another payment. Reusing it for another operation or with a different order, amount, method, or reference returns `409` (`request_id already used for a different request`). A failed request rolls back its key, so it can be corrected and retried with that UUID. Keys are scoped by user.
@@ -508,6 +521,7 @@ Response:
 
 ### `GET /payments`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Query:** optional `customer_id` integer, `order_id` integer, `from` and `to` ISO dates (inclusive), `page`, `limit`.
 - **Body:** None.
 - **Success:** `200`; errors: `400`, `401`, `403`.
@@ -518,6 +532,7 @@ Response:
 
 ### `GET /customers/:id/ledger`
 
+- **Roles:** `sales_officer`, `manager`, `admin`.
 - **Path:** `id` positive integer.
 - **Query:** `page` integer and `limit` integer.
 - **Body:** None. Order debits and payment credits are returned newest-first; each `balance` is computed in chronological order.
@@ -542,7 +557,7 @@ Receipt payment entries also include nullable `receipt_no`; order entries and pa
 
 ### `POST /customers/:id/receipts`
 
-- **Roles:** `sales_officer`, `manager`, `admin`. Sales officers allocate only across orders they created.
+- **Roles:** `sales_officer`, `manager`. Sales officers allocate only across orders they created.
 - **Path:** `id` positive integer.
 - **Body:** `amount` positive decimal string matching `^\\d{1,12}(\\.\\d{1,2})?$` (JSON numbers are rejected), `method` (`cash`, `bank`, or `mobile`), optional `reference` string up to 100 characters, optional `note` string up to 500 characters, and optional `request_id` UUID.
 - When `request_id` is supplied, repeating the same request as the same user returns the original response without creating another receipt or payment. Reusing it for another operation or with a different customer, amount, method, or reference returns `409` (`request_id already used for a different request`). A failed request rolls back its key, so it can be corrected and retried with that UUID. Keys are scoped by user.

@@ -1730,16 +1730,16 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(otherOfficerList.status, 200);
     assert.ok(!otherOfficerList.data.items.some((item) => item.id === ownTransfer.id));
     assert.equal((await request(`/stock-transfers/${ownTransfer.id}`, { token: tokens.warehouse })).status, 403);
-    const adminOwnTransfer = await createTransfer(tokens.admin, chattogram.id, dhaka.id, [
+    const warehouseOwnTransfer = await createTransfer(tokens.warehouse, chattogram.id, dhaka.id, [
       { product_id: product10.id, quantity: '1' },
     ]);
     const ownOfficerDecision = await decide(warehouse2Token, ownTransfer.approval_id, 'approved');
     assert.equal(ownOfficerDecision.status, 409);
-    const ownAdminDecision = await decide(tokens.admin, adminOwnTransfer.approval_id, 'approved');
-    assert.equal(ownAdminDecision.status, 409);
+    const ownWarehouseDecision = await decide(tokens.warehouse, warehouseOwnTransfer.approval_id, 'approved');
+    assert.equal(ownWarehouseDecision.status, 409);
     const managerTransfers = await request('/stock-transfers?status=pending&limit=100', { token: tokens.manager });
     assert.ok(managerTransfers.data.items.some((item) => item.id === ownTransfer.id));
-    assert.ok(managerTransfers.data.items.some((item) => item.id === adminOwnTransfer.id));
+    assert.ok(managerTransfers.data.items.some((item) => item.id === warehouseOwnTransfer.id));
     assert.ok(secondWarehouseUser.rows[0].id);
     assert.equal((await request('/stock-transfers', { token: tokens.sales, method: 'POST', body: {} })).status, 403);
     assert.equal((await request('/stock-transfers', { token: tokens.employee, method: 'POST', body: {} })).status, 403);
@@ -1833,6 +1833,101 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
       .filter((movement) => movement.id === String(adjusted.data.movement.id));
     assert.equal(ledger.length, 1);
     assert.equal(ledger[0].quantity_change, '1.125');
+  });
+
+  await t.test('admin is read-only for sales and stock writes while authorized roles can write', async () => {
+    const tag = randomUUID();
+    const customerBody = { name: `Role Permission Customer ${tag}`, credit_limit: '1000000.00' };
+    const adminCustomerCreate = await request('/customers', {
+      token: tokens.admin, method: 'POST', body: customerBody,
+    });
+    assert.equal(adminCustomerCreate.status, 403);
+    const customer = await createCustomer(tokens.manager, customerBody.name, customerBody.credit_limit);
+
+    const adminCustomerUpdate = await request(`/customers/${customer.id}`, {
+      token: tokens.admin, method: 'PATCH', body: { phone: '+8801700000011' },
+    });
+    assert.equal(adminCustomerUpdate.status, 403);
+    const customerUpdate = await request(`/customers/${customer.id}`, {
+      token: tokens.manager, method: 'PATCH', body: { phone: '+8801700000011' },
+    });
+    assert.equal(customerUpdate.status, 200, JSON.stringify(customerUpdate.payload));
+
+    const adminOrderCreate = await request('/sales-orders', {
+      token: tokens.admin, method: 'POST',
+      body: { customer_id: customer.id, warehouse_id: chattogram.id, items: [{ product_id: product10.id, quantity: '1' }] },
+    });
+    assert.equal(adminOrderCreate.status, 403);
+    const paymentOrder = await createOrder(tokens.manager, customer.id, chattogram.id, product10.id, '1');
+    const adminConfirm = await confirm(tokens.admin, paymentOrder.id);
+    assert.equal(adminConfirm.status, 403);
+    const confirmedPaymentOrder = await confirm(tokens.manager, paymentOrder.id);
+    assert.equal(confirmedPaymentOrder.status, 200, JSON.stringify(confirmedPaymentOrder.payload));
+
+    const adminPayment = await request(`/sales-orders/${paymentOrder.id}/payments`, {
+      token: tokens.admin, method: 'POST', body: { amount: '1.00', method: 'cash' },
+    });
+    assert.equal(adminPayment.status, 403);
+    const payment = await request(`/sales-orders/${paymentOrder.id}/payments`, {
+      token: tokens.manager, method: 'POST', body: { amount: '1.00', method: 'cash' },
+    });
+    assert.equal(payment.status, 201, JSON.stringify(payment.payload));
+
+    const receiptOrder = await createOrder(tokens.sales, customer.id, chattogram.id, product12.id, '1');
+    const receiptOrderConfirmation = await confirm(tokens.sales, receiptOrder.id);
+    assert.equal(receiptOrderConfirmation.status, 200, JSON.stringify(receiptOrderConfirmation.payload));
+    const receiptBody = { amount: '1.00', method: 'cash' };
+    const adminReceipt = await createReceipt(tokens.admin, customer.id, receiptBody);
+    assert.equal(adminReceipt.status, 403);
+    const receipt = await createReceipt(tokens.sales, customer.id, receiptBody);
+    assert.equal(receipt.status, 201, JSON.stringify(receipt.payload));
+
+    const draftToCancel = await createOrder(tokens.sales, customer.id, chattogram.id, product16.id, '1');
+    const adminCancel = await request(`/sales-orders/${draftToCancel.id}/cancel`, {
+      token: tokens.admin, method: 'POST', body: {},
+    });
+    assert.equal(adminCancel.status, 403);
+    const cancelled = await request(`/sales-orders/${draftToCancel.id}/cancel`, {
+      token: tokens.sales, method: 'POST', body: {},
+    });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.payload));
+
+    const stockBody = { warehouse_id: dhaka.id, product_id: product16.id, quantity: '0.001' };
+    const adminStockIn = await request('/stock/in', { token: tokens.admin, method: 'POST', body: stockBody });
+    assert.equal(adminStockIn.status, 403);
+    const stockIn = await request('/stock/in', { token: tokens.warehouse, method: 'POST', body: stockBody });
+    assert.equal(stockIn.status, 201, JSON.stringify(stockIn.payload));
+
+    const adjustmentBody = {
+      warehouse_id: dhaka.id, product_id: product16.id, quantity_change: '0.001', reason: 'Role permission check',
+    };
+    const adminAdjustment = await request('/stock/adjustments', {
+      token: tokens.admin, method: 'POST', body: adjustmentBody,
+    });
+    assert.equal(adminAdjustment.status, 403);
+    const adjustment = await request('/stock/adjustments', {
+      token: tokens.warehouse, method: 'POST', body: adjustmentBody,
+    });
+    assert.equal(adjustment.status, 201, JSON.stringify(adjustment.payload));
+
+    const transferBody = {
+      from_warehouse_id: chattogram.id, to_warehouse_id: dhaka.id,
+      items: [{ product_id: product16.id, quantity: '0.001' }],
+    };
+    const adminTransfer = await request('/stock-transfers', {
+      token: tokens.admin, method: 'POST', body: transferBody,
+    });
+    assert.equal(adminTransfer.status, 403);
+    const transfer = await request('/stock-transfers', {
+      token: tokens.warehouse, method: 'POST', body: transferBody,
+    });
+    assert.equal(transfer.status, 201, JSON.stringify(transfer.payload));
+
+    for (const route of ['/sales-orders?limit=1', '/payments?limit=1', '/customers?limit=1', '/products?limit=1',
+      '/stock?limit=1', '/stock-transfers?limit=1']) {
+      const read = await request(route, { token: tokens.admin });
+      assert.equal(read.status, 200, `${route}: ${JSON.stringify(read.payload)}`);
+    }
   });
 
   await t.test('real HTTP sales payment, dashboard, and warehouse adjustment smoke flow', async () => {
