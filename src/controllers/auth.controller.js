@@ -1,15 +1,26 @@
 const {
   login: loginUser,
+  register: registerUser,
   getProfile,
   getDemoAccounts: listDemoAccounts,
 } = require('../services/auth.service');
 
 async function login(req, res) {
-  const data = await loginUser(req.body.identifier || req.body.email, req.body.password);
+  const data = await loginUser(req.body.identifier || req.body.email, req.body.password, req.ip);
   res.status(200).json({
     success: true,
     data,
     message: 'Login successful',
+  });
+}
+
+async function register(req, res) {
+  await registerUser(req.body, { ip: req.ip });
+  const message = 'Request received. An admin will review it.';
+  res.status(202).json({
+    success: true,
+    data: { message },
+    message,
   });
 }
 
@@ -36,4 +47,4 @@ async function getDemoAccounts(req, res) {
   });
 }
 
-module.exports = { login, getMe, getDemoAccounts };
+module.exports = { login, register, getMe, getDemoAccounts };

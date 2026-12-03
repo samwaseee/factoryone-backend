@@ -23,6 +23,7 @@ function errorHandler(error, req, res, next) {
       : status >= 500
         ? 'Internal server error'
         : error.message),
+    ...(typeof error.apiCode === 'string' ? { code: error.apiCode } : {}),
   });
 }
 

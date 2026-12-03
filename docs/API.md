@@ -58,6 +58,8 @@ For example, an initial payment with more than two decimal places returns:
 
 `400` means invalid input (including database check-constraint violations), `401` means missing/invalid authentication, `403` means the authenticated role or user is not allowed, `404` means the requested record/route was not found, and `409` means a state or balance conflict (including duplicate values and foreign-key violations). Database error details are not returned to clients. Unhandled server/database errors return `500` with message `Internal server error`.
 
+Lifecycle login failures after a correct password include a `code` field: `ACCOUNT_PENDING`, `ACCOUNT_REJECTED`, or `ACCOUNT_DISABLED`. Invalid identifiers and incorrect passwords continue to return the same `401` response without a code.
+
 ## Health
 
 ### `GET /health`
@@ -103,10 +105,21 @@ Warehouse officer response shape:
 - **Roles:** Public.
 - **Query:** None.
 - **Body:** `identifier` string (email address or employee ID, up to 255 characters), `password` string. The legacy `email` string field (email address, up to 255 characters) remains supported for installed apps; send either `identifier` or `email`.
-- **Success:** `200`; errors: `400`, `401`.
+- **Success:** `200`; errors: `400`, `401`, `403` (`ACCOUNT_PENDING`, `ACCOUNT_REJECTED`, or `ACCOUNT_DISABLED` after password verification).
 
 ```json
 {"success":true,"data":{"token":"<redacted captured test JWT>","user":{"id":5,"employee_id":"EMP-0005","name":"Demo Sales Officer","email":"sales_officer@factoryone.com","role":"sales_officer","is_active":true,"phone":null,"designation":null,"department_id":2,"manager_id":null}},"message":"Login successful"}
+```
+
+### `POST /auth/register`
+
+- **Roles:** Public.
+- **Body:** `name` (2–100 characters), `email` (valid email; normalized to lowercase), `password` (10–72 characters), and optional `phone` and `note` (up to 300 characters). Unknown fields, including client-supplied `role` or `status`, are rejected.
+- New accounts are created as `employee` with `pending` status and no employee ID. A notification is sent to every active admin, and the request is rate-limited to five attempts per IP per hour.
+- **Success:** Always `202`, including for an already registered email; the response does not reveal whether the email exists. Errors: `400`, `429`.
+
+```json
+{"success":true,"data":{"message":"Request received. An admin will review it."},"message":"Request received. An admin will review it."}
 ```
 
 ### `GET /auth/me`
@@ -128,6 +141,44 @@ Warehouse officer response shape:
 ```json
 {"success":true,"data":[{"email":"admin@factoryone.com","employee_id":"EMP-0007","name":"Demo Admin","role":"admin"},{"email":"manager@factoryone.com","employee_id":"EMP-0001","name":"Demo Manager","role":"manager"},{"email":"sales_officer@factoryone.com","employee_id":"EMP-0005","name":"Demo Sales Officer","role":"sales_officer"},{"email":"warehouse_officer@factoryone.com","employee_id":"EMP-0004","name":"Demo Warehouse Officer","role":"warehouse_officer"}],"message":"Demo accounts retrieved successfully"}
 ```
+
+## Admin user management
+
+Every endpoint in this section requires an authenticated `admin` token. User responses never include password hashes. Pending and rejected users may have a `null` employee ID; approval assigns the ID using the existing employee-ID sequence.
+
+### `GET /admin/users`
+
+- **Query:** Optional `status` (`pending`, `active`, `rejected`, `disabled`), `role`, `search` (name, email, employee ID, or phone), `page`, and `limit` (clamped to 100).
+- **Success:** `200`; errors: `400`, `401`, `403`.
+- Items contain `id`, `employee_id`, `name`, `email`, `phone`, `role`, `status`, `signup_note`, `manager_id`, `rejection_reason`, `created_at`, and `approved_at`. Results are sorted newest first.
+
+### `GET /admin/users/{id}`
+
+- **Success:** `200`; errors: `401`, `403`, `404`.
+- Returns the same safe user fields as the list endpoint.
+
+### `POST /admin/users/{id}/approve`
+
+- **Body:** Required `role` (`sales_officer`, `manager`, `warehouse_officer`, `hr_officer`, `employee`, or `transporter`); optional `manager_id`, which must identify an active manager. `admin` is not an allowed approval role.
+- Only pending users can be approved. Approval activates the account, assigns an employee ID, records the admin and approval time, and notifies the user.
+- **Success:** `200`; errors: `400` (invalid role/manager), `401`, `403`, `404`, `409` (not pending).
+
+### `POST /admin/users/{id}/reject`
+
+- **Body:** Required `reason` (3–300 characters). Only pending users can be rejected.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (not pending).
+
+### `PATCH /admin/users/{id}`
+
+- **Body:** Optional `role` (same allowed roles as approval) and/or `status` (`active` or `disabled`); at least one field is required. Only active or disabled users can be updated. Admins cannot change their own role/status or another admin's role/status.
+- **Success:** `200`; errors: `400`, `401`, `403`, `404`, `409` (unsupported state or protected admin account).
+
+### `GET /admin/audit-logs`
+
+- **Query:** Optional `action`, `actor_id`, `from`, `to`, `page`, and `limit` (clamped to 100). Results are newest first and include actor name and employee ID when available.
+- **Success:** `200`; errors: `400`, `401`, `403`.
+
+Audit records include registration, login success/failure, approval, rejection, role changes, and enable/disable actions. Login audit metadata contains the identifier only, never the supplied password.
 
 ## Customers
 

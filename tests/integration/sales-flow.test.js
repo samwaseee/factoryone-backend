@@ -2,9 +2,9 @@ const assert = require('node:assert/strict');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
-require('dotenv').config();
 const integrationPassword = randomBytes(32).toString('base64url');
 
 function hashIdempotencyRequest(operation, resourceId, input) {
@@ -35,12 +35,18 @@ if (!testDatabaseUrl) {
   skipReason = `DATABASE_URL_TEST must name a database ending in _test; found ${testDatabaseName || 'an invalid database URL'}. Refusing to migrate or seed it.`;
 }
 
-function runSeed() {
+function runSeed(emptyEnvPath) {
   const seedPath = path.join(__dirname, '..', '..', 'src', 'db', 'seed.js');
   const result = spawnSync(process.execPath, [seedPath], {
     cwd: path.join(__dirname, '..', '..'),
     encoding: 'utf8',
-    env: { ...process.env, DATABASE_URL: testDatabaseUrl, ALLOW_SEED: 'true', SEED_PASSWORD: integrationPassword },
+    env: {
+      ...process.env,
+      DATABASE_URL: testDatabaseUrl,
+      DOTENV_CONFIG_PATH: emptyEnvPath,
+      ALLOW_SEED: 'true',
+      SEED_PASSWORD: integrationPassword,
+    },
     timeout: 120_000,
   });
   if (result.error) throw result.error;
@@ -49,17 +55,42 @@ function runSeed() {
   }
 }
 
-function runMigrations() {
+function runMigrations(emptyEnvPath) {
   const migrationPath = path.join(__dirname, '..', '..', 'src', 'db', 'migrate.js');
   const result = spawnSync(process.execPath, [migrationPath], {
     cwd: path.join(__dirname, '..', '..'),
     encoding: 'utf8',
-    env: { ...process.env, DATABASE_URL: testDatabaseUrl },
+    env: { ...process.env, DATABASE_URL: testDatabaseUrl, DOTENV_CONFIG_PATH: emptyEnvPath },
     timeout: 120_000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`Test database migrations failed (exit ${result.status}).\n${result.stdout}\n${result.stderr}`);
+  }
+}
+
+async function readUsersForMigrationCheck() {
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: testDatabaseUrl });
+  try {
+    const table = await pool.query(
+      `SELECT 1 FROM information_schema.tables
+       WHERE table_schema = current_schema() AND table_name = 'users'`,
+    );
+    if (!table.rowCount) return null;
+    const columns = await pool.query(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'users'`,
+    );
+    const names = new Set(columns.rows.map(({ column_name }) => column_name));
+    if (!names.has('employee_id')) return null;
+    const status = names.has('status') ? 'status' : "'active'::text AS status";
+    const result = await pool.query(
+      `SELECT id, employee_id, ${status} FROM users ORDER BY id`,
+    );
+    return result.rows;
+  } finally {
+    await pool.end();
   }
 }
 
@@ -86,8 +117,18 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
   process.env.DATABASE_URL = testDatabaseUrl;
   process.env.ENABLE_DEMO_ACCOUNTS = 'true';
   process.env.ENABLE_API_DOCS = 'true';
-  runMigrations();
-  runSeed();
+  const emptyEnvPath = path.join(os.tmpdir(), `factoryone-test-${randomUUID()}.env`);
+  await fs.writeFile(emptyEnvPath, '');
+  try {
+    const usersBeforeMigration = await readUsersForMigrationCheck();
+    runMigrations(emptyEnvPath);
+    if (usersBeforeMigration !== null) {
+      assert.deepEqual(await readUsersForMigrationCheck(), usersBeforeMigration);
+    }
+    runSeed(emptyEnvPath);
+  } finally {
+    await fs.unlink(emptyEnvPath);
+  }
 
   const app = require('../../src/app');
   const { pool } = require('../../src/db/pool');
@@ -463,14 +504,20 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     assert.equal(specResponse.status, 200);
     const spec = await specResponse.json();
     const methods = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
-    const exceptions = new Set(['/api/v1/health', '/api/v1/auth/login', '/api/v1/auth/demo-accounts']);
+    const publicRoutes = new Set([
+      'GET /api/v1/health',
+      'POST /api/v1/auth/login',
+      'GET /api/v1/auth/demo-accounts',
+      // Public by design: rate-limited, creates a pending account.
+      'POST /api/v1/auth/register',
+    ]);
     const routes = [{ path: '/api/v1/auth/me', method: 'get' }];
     const knownRoutes = new Set(['GET /api/v1/auth/me']);
     for (const [path, pathSpec] of Object.entries(spec.paths)) {
-      if (exceptions.has(path.replace(/\/$/, ''))) continue;
       for (const method of Object.keys(pathSpec)) {
         if (methods.has(method)) {
           const key = `${method.toUpperCase()} ${path}`;
+          if (publicRoutes.has(key)) continue;
           if (!knownRoutes.has(key)) {
             routes.push({ path, method });
             knownRoutes.add(key);
@@ -478,6 +525,21 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
         }
       }
     }
+    const adminRoutes = [
+      'GET /api/v1/admin/users',
+      'GET /api/v1/admin/users/{id}',
+      'POST /api/v1/admin/users/{id}/approve',
+      'POST /api/v1/admin/users/{id}/reject',
+      'PATCH /api/v1/admin/users/{id}',
+      'GET /api/v1/admin/audit-logs',
+    ];
+    for (const route of adminRoutes) {
+      assert.ok(knownRoutes.has(route), `Admin route is missing from protected routes: ${route}`);
+    }
+
+    const registerResponse = await fetch(`${origin}/api/v1/auth/register`, { method: 'POST' });
+    assert.equal(registerResponse.status, 400, 'public registration should reject an empty body, not require authentication');
+
     const failures = [];
     for (const route of routes) {
       const urlPath = route.path.replace(/\{[^}]+\}/g, '1');
@@ -1961,5 +2023,341 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
     const movements = await request(`/stock/movements?warehouse_id=${dhaka.id}&product_id=${product10.id}`, { token: warehouseToken });
     assert.equal(movements.status, 200, JSON.stringify(movements.payload));
     assert.ok(movements.data.items.some((movement) => movement.id === String(adjustment.data.movement.id)));
+  });
+
+  await t.test('registration, approval, rejection, account status, admin access, and audit lifecycle', async () => {
+    const bcrypt = require('bcrypt');
+    const tag = randomUUID();
+    const password = 'Lifecycle-test-password-42';
+    const email = `lifecycle-${tag}@example.com`;
+    const adminId = (await pool.query(
+      "SELECT id FROM users WHERE email = 'admin@factoryone.com'",
+    )).rows[0].id;
+    const otherAdminEmail = `lifecycle-admin-${tag}@example.com`;
+    const otherAdmin = await pool.query(
+      `INSERT INTO users (full_name, email, password_hash, role)
+       VALUES ('Lifecycle Second Admin', $1, $2, 'admin') RETURNING id`,
+      [otherAdminEmail, await bcrypt.hash(password, 4)],
+    );
+    const managerId = (await pool.query(
+      "SELECT id FROM users WHERE email = 'manager@factoryone.com' AND status = 'active'",
+    )).rows[0].id;
+    const registrationBody = {
+      name: 'Lifecycle Pending User',
+      email,
+      password,
+      phone: '+8801700009911',
+      note: 'Integration lifecycle request',
+    };
+    const register = (body, ip) => request('/auth/register', {
+      method: 'POST',
+      body,
+      headers: { 'x-forwarded-for': ip },
+    });
+
+    const registration = await register(registrationBody, '203.0.113.31');
+    assert.equal(registration.status, 202, JSON.stringify(registration.payload));
+    assert.equal(registration.data.message, 'Request received. An admin will review it.');
+    const pending = (await pool.query(
+      'SELECT id, role, status, employee_id, signup_note, password_hash FROM users WHERE email = $1',
+      [email],
+    )).rows[0];
+    assert.equal(pending.role, 'employee');
+    assert.equal(pending.status, 'pending');
+    assert.equal(pending.employee_id, null);
+    assert.equal(pending.signup_note, registrationBody.note);
+    assert.notEqual(pending.password_hash, password);
+    const activeAdminIds = (await pool.query(
+      "SELECT id FROM users WHERE role = 'admin' AND status = 'active' AND is_active = TRUE ORDER BY id",
+    )).rows.map(({ id }) => id);
+    const registrationNotifications = (await pool.query(
+      `SELECT user_id FROM notifications
+       WHERE title = 'New sign-up request' AND body = $1 ORDER BY user_id`,
+      [`${registrationBody.name} has requested an account.`],
+    )).rows.map(({ user_id }) => user_id);
+    assert.deepEqual(registrationNotifications, activeAdminIds);
+
+    const duplicate = await register(registrationBody, '203.0.113.31');
+    assert.equal(duplicate.status, 202);
+    assert.deepEqual(duplicate.payload, registration.payload);
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS count FROM users WHERE email = $1', [email])).rows[0].count, 1);
+    assert.equal((await pool.query(
+      `SELECT COUNT(*)::int AS count FROM notifications
+       WHERE title = 'New sign-up request' AND body = $1`,
+      [`${registrationBody.name} has requested an account.`],
+    )).rows[0].count, activeAdminIds.length);
+    assert.equal((await pool.query(
+      "SELECT COUNT(*)::int AS count FROM audit_logs WHERE action = 'user.register' AND entity_id::text = $1",
+      [String(pending.id)],
+    )).rows[0].count, 1);
+
+    const unknownFieldsEmail = `lifecycle-unknown-${tag}@example.com`;
+    const unknownFields = await register({
+      ...registrationBody,
+      email: unknownFieldsEmail,
+      role: 'admin',
+      status: 'active',
+    }, '203.0.113.32');
+    assert.equal(unknownFields.status, 400);
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS count FROM users WHERE email = $1', [unknownFieldsEmail])).rows[0].count, 0);
+
+    const limitIp = '198.51.100.230';
+    const limitedResponses = [];
+    for (let index = 0; index < 6; index += 1) {
+      limitedResponses.push(await register({
+        name: `Rate Limited ${index}`,
+        email: `lifecycle-rate-${tag}-${index}@example.com`,
+        password,
+      }, limitIp));
+    }
+    assert.deepEqual(limitedResponses.map(({ status }) => status), [202, 202, 202, 202, 202, 429]);
+    assert.equal(limitedResponses[5].payload.success, false);
+
+    const pendingList = await request(`/admin/users?status=pending&search=${encodeURIComponent(email)}`, { token: tokens.admin });
+    assert.equal(pendingList.status, 200, JSON.stringify(pendingList.payload));
+    assert.equal(pendingList.data.items.length, 1);
+    assert.equal(pendingList.data.items[0].email, email);
+    assert.equal(Object.hasOwn(pendingList.data.items[0], 'password_hash'), false);
+    const pendingDetail = await request(`/admin/users/${pending.id}`, { token: tokens.admin });
+    assert.equal(pendingDetail.status, 200);
+    assert.equal(pendingDetail.data.status, 'pending');
+
+    const wrongPendingPassword = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: email, password: 'wrong-password' },
+      headers: { 'x-forwarded-for': '203.0.113.33' },
+    });
+    assert.equal(wrongPendingPassword.status, 401);
+    assert.equal(wrongPendingPassword.payload.message, 'Invalid email or password');
+    assert.equal(wrongPendingPassword.payload.code, undefined);
+    const pendingLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: email, password },
+      headers: { 'x-forwarded-for': '203.0.113.34' },
+    });
+    assert.equal(pendingLogin.status, 403);
+    assert.equal(pendingLogin.payload.code, 'ACCOUNT_PENDING');
+
+    const approved = await request(`/admin/users/${pending.id}/approve`, {
+      token: tokens.admin,
+      method: 'POST',
+      body: { role: 'sales_officer', manager_id: managerId },
+    });
+    assert.equal(approved.status, 200, JSON.stringify(approved.payload));
+    assert.equal(approved.data.role, 'sales_officer');
+    assert.equal(approved.data.status, 'active');
+    assert.match(approved.data.employee_id, /^EMP-[0-9]{4,}$/);
+    const approvedRow = (await pool.query(
+      'SELECT role, status, employee_id, manager_id, approved_by, approved_at FROM users WHERE id = $1',
+      [pending.id],
+    )).rows[0];
+    assert.equal(approvedRow.role, 'sales_officer');
+    assert.equal(approvedRow.status, 'active');
+    assert.equal(approvedRow.manager_id, managerId);
+    assert.equal(approvedRow.approved_by, adminId);
+    assert.ok(approvedRow.approved_at);
+    assert.equal((await pool.query(
+      "SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND title = 'Sign-up request approved'",
+      [pending.id],
+    )).rows[0].count, 1);
+
+    const successfulLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: email, password },
+      headers: { 'x-forwarded-for': '203.0.113.35' },
+    });
+    assert.equal(successfulLogin.status, 200, JSON.stringify(successfulLogin.payload));
+    const activeToken = successfulLogin.data.token;
+    assert.equal((await request('/auth/me', { token: activeToken })).status, 200);
+
+    const nonAdminRoutes = [
+      ['/admin/users', 'GET'],
+      [`/admin/users/${pending.id}`, 'GET'],
+      [`/admin/users/${pending.id}/approve`, 'POST'],
+      [`/admin/users/${pending.id}/reject`, 'POST'],
+      [`/admin/users/${pending.id}`, 'PATCH'],
+      ['/admin/audit-logs', 'GET'],
+    ];
+    for (const [route, method] of nonAdminRoutes) {
+      const forbidden = await request(route, {
+        token: tokens.sales,
+        method,
+        ...(method === 'POST' ? { body: { role: 'employee', reason: 'Not allowed' } } : {}),
+        ...(method === 'PATCH' ? { body: { status: 'disabled' } } : {}),
+      });
+      assert.equal(forbidden.status, 403, `${method} ${route}: ${JSON.stringify(forbidden.payload)}`);
+    }
+
+    const repeatApproval = await request(`/admin/users/${pending.id}/approve`, {
+      token: tokens.admin,
+      method: 'POST',
+      body: { role: 'sales_officer' },
+    });
+    assert.equal(repeatApproval.status, 409);
+
+    const rejectedEmail = `lifecycle-rejected-${tag}@example.com`;
+    const rejectedRegistration = await register({
+      name: 'Lifecycle Rejected User',
+      email: rejectedEmail,
+      password,
+    }, '203.0.113.36');
+    assert.equal(rejectedRegistration.status, 202);
+    const rejectedUser = (await pool.query(
+      'SELECT id FROM users WHERE email = $1',
+      [rejectedEmail],
+    )).rows[0];
+    const disallowedAdminApproval = await request(`/admin/users/${rejectedUser.id}/approve`, {
+      token: tokens.admin,
+      method: 'POST',
+      body: { role: 'admin' },
+    });
+    assert.equal(disallowedAdminApproval.status, 400);
+    const rejection = await request(`/admin/users/${rejectedUser.id}/reject`, {
+      token: tokens.admin,
+      method: 'POST',
+      body: { reason: 'Not eligible for this account role' },
+    });
+    assert.equal(rejection.status, 200, JSON.stringify(rejection.payload));
+    assert.equal(rejection.data.status, 'rejected');
+    assert.equal(rejection.data.employee_id, null);
+    const rejectedLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: rejectedEmail, password },
+      headers: { 'x-forwarded-for': '203.0.113.37' },
+    });
+    assert.equal(rejectedLogin.status, 403);
+    assert.equal(rejectedLogin.payload.code, 'ACCOUNT_REJECTED');
+    const duplicateRejected = await register({
+      name: 'Lifecycle Rejected User',
+      email: rejectedEmail,
+      password: 'a-different-password',
+    }, '203.0.113.38');
+    assert.equal(duplicateRejected.status, 202);
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS count FROM users WHERE email = $1', [rejectedEmail])).rows[0].count, 1);
+
+    const disabled = await request(`/admin/users/${pending.id}`, {
+      token: tokens.admin,
+      method: 'PATCH',
+      body: { status: 'disabled' },
+    });
+    assert.equal(disabled.status, 200, JSON.stringify(disabled.payload));
+    assert.equal(disabled.data.status, 'disabled');
+    assert.equal((await request('/auth/me', { token: activeToken })).status, 401);
+    const disabledLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: email, password },
+      headers: { 'x-forwarded-for': '203.0.113.39' },
+    });
+    assert.equal(disabledLogin.status, 403);
+    assert.equal(disabledLogin.payload.code, 'ACCOUNT_DISABLED');
+    const enabled = await request(`/admin/users/${pending.id}`, {
+      token: tokens.admin,
+      method: 'PATCH',
+      body: { status: 'active' },
+    });
+    assert.equal(enabled.status, 200);
+    assert.equal(enabled.data.status, 'active');
+    const reenabledLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: email, password },
+      headers: { 'x-forwarded-for': '203.0.113.40' },
+    });
+    assert.equal(reenabledLogin.status, 200, JSON.stringify(reenabledLogin.payload));
+    assert.equal((await request('/auth/me', { token: reenabledLogin.data.token })).status, 200);
+
+    for (const [userId, body] of [
+      [adminId, { status: 'disabled' }],
+      [adminId, { role: 'manager' }],
+      [otherAdmin.rows[0].id, { status: 'disabled' }],
+      [otherAdmin.rows[0].id, { role: 'manager' }],
+    ]) {
+      const protectedAdmin = await request(`/admin/users/${userId}`, {
+        token: tokens.admin,
+        method: 'PATCH',
+        body,
+      });
+      assert.equal(protectedAdmin.status, 409, JSON.stringify(protectedAdmin.payload));
+    }
+
+    const auditList = await request(`/admin/audit-logs?action=user.approve&actor_id=${adminId}&limit=100`, {
+      token: tokens.admin,
+    });
+    assert.equal(auditList.status, 200, JSON.stringify(auditList.payload));
+    const approvalAudit = auditList.data.items.find((item) => item.entity_id === String(pending.id));
+    assert.ok(approvalAudit);
+    assert.equal(approvalAudit.actor_name, 'Demo Admin');
+    assert.ok(approvalAudit.actor_employee_id);
+
+    const lifecycleIds = [String(pending.id), String(rejectedUser.id)];
+    const auditRows = await pool.query(
+      `SELECT action, metadata::text AS metadata FROM audit_logs
+       WHERE entity_type IN ('user', 'auth') AND entity_id::text = ANY($1::text[])`,
+      [lifecycleIds],
+    );
+    const auditActions = new Set(auditRows.rows.map(({ action }) => action));
+    for (const action of ['user.register', 'user.approve', 'user.reject', 'user.disable', 'user.enable', 'auth.login', 'auth.login_failed']) {
+      assert.ok(auditActions.has(action), `missing audit action ${action}`);
+    }
+    for (const row of auditRows.rows.filter(({ action }) => action === 'auth.login_failed')) {
+      assert.deepEqual(Object.keys(JSON.parse(row.metadata)), ['identifier']);
+    }
+    const hashes = (await pool.query(
+      'SELECT password_hash FROM users WHERE id = ANY($1::int[])',
+      [[pending.id, rejectedUser.id]],
+    )).rows.map(({ password_hash }) => password_hash);
+    const serializedAudit = JSON.stringify(auditRows.rows);
+    assert.equal(serializedAudit.includes(password), false);
+    assert.ok(hashes.every((hash) => !serializedAudit.includes(hash)));
+  });
+
+  await t.test('lifecycle migration is idempotent and preserves existing employee IDs', async () => {
+    const before = await pool.query('SELECT id, employee_id, status FROM users ORDER BY id');
+    const migrationPath = path.join(__dirname, '..', '..', 'src', 'db', 'migrations', '010_user_lifecycle.sql');
+    const migrationSql = await fs.readFile(migrationPath, 'utf8');
+    const client = await pool.connect();
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await client.query('BEGIN');
+        await client.query(migrationSql);
+        await client.query('COMMIT');
+      }
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    const after = await pool.query('SELECT id, employee_id, status FROM users ORDER BY id');
+    assert.deepEqual(after.rows, before.rows);
+  });
+
+  await t.test('employee ID status constraint allows null only for pending or rejected accounts', async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('ALTER TABLE users DISABLE TRIGGER users_assign_employee_id');
+      for (const status of ['active', 'disabled']) {
+        await client.query('SAVEPOINT invalid_employee_id');
+        let constraintError;
+        try {
+          await client.query(
+            `INSERT INTO users (full_name, email, password_hash, role, status, employee_id)
+             VALUES ('Invalid employee ID', $1, 'not-a-real-password-hash', 'employee', $2, NULL)`,
+            [`lifecycle-null-${status}-${randomUUID()}@example.com`, status],
+          );
+        } catch (error) {
+          constraintError = error;
+        }
+        assert.equal(constraintError?.code, '23514');
+        assert.equal(constraintError?.constraint, 'users_employee_id_status_check');
+        await client.query('ROLLBACK TO SAVEPOINT invalid_employee_id');
+      }
+      await client.query('ROLLBACK');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   });
 });
