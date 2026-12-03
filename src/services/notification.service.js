@@ -1,6 +1,15 @@
 const { pool } = require('../db/pool');
 const { httpError } = require('./approval/approval.service');
 
+async function createWithClient(client, userId, title, body) {
+  const result = await client.query(
+    `INSERT INTO notifications (user_id, title, body)
+     VALUES ($1, $2, $3) RETURNING id, title, body, is_read, created_at`,
+    [userId, title, body],
+  );
+  return result.rows[0];
+}
+
 async function list(userId, page, limit) {
   page = Number.isInteger(page) && page > 0 ? page : 1;
   limit = Number.isInteger(limit) ? Math.min(100, Math.max(1, limit)) : 20;
@@ -39,4 +48,4 @@ async function markAllRead(userId) {
   return { updated: result.rowCount };
 }
 
-module.exports = { list, unreadCount, markRead, markAllRead };
+module.exports = { createWithClient, list, unreadCount, markRead, markAllRead };

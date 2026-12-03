@@ -42,13 +42,13 @@ const authenticate = asyncHandler(async (req, res, next) => {
   }
 
   const result = await pool.query(
-    `SELECT id, full_name, email, employee_id, role, is_active, phone, designation, department_id, manager_id
+    `SELECT id, full_name, email, employee_id, role, is_active, status, phone, designation, department_id, manager_id
      FROM users
      WHERE id = $1`,
     [payload.id],
   );
   const user = result.rows[0];
-  if (!user || !user.is_active) {
+  if (!user || !user.is_active || user.status !== 'active') {
     return next(createUnauthorizedError());
   }
 

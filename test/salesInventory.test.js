@@ -33,12 +33,14 @@ test('login accepts employee IDs and email identifiers while preserving identica
   const passwordHash = await bcrypt.hash('valid-password', 4);
   const account = {
     id: 12, full_name: 'Test Employee', email: 'worker@example.com', employee_id: 'EMP-0012',
-    password_hash: passwordHash, role: 'employee', is_active: true,
+    password_hash: passwordHash, role: 'employee', is_active: true, status: 'active',
     phone: null, designation: null, department_id: null, manager_id: null,
   };
   const previousSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = 'unit-test-jwt-secret';
   setHandler((sql, [identifier]) => {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [], rowCount: 0 };
+    if (sql.startsWith('INSERT INTO audit_logs')) return { rows: [], rowCount: 1 };
     assert.match(sql, /LOWER\(u\.employee_id\)/);
     const found = [account.email, account.employee_id, 'EMP-INACTIVE'].some((value) => value.toLowerCase() === identifier.toLowerCase());
     return { rows: found ? [{ ...account, is_active: identifier === 'EMP-INACTIVE' ? false : account.is_active }] : [], rowCount: found ? 1 : 0 };
@@ -57,10 +59,67 @@ test('login accepts employee IDs and email identifiers while preserving identica
     ].map((promise) => promise.then(() => null, (error) => error)));
     assert.ok(failures.every((error) => error?.status === 401));
     assert.equal(new Set(failures.map((error) => error.message)).size, 1);
+    const auditRows = calls.filter(({ sql }) => sql.startsWith('INSERT INTO audit_logs'));
+    assert.equal(auditRows.length, 7);
+    assert.ok(auditRows.every(({ params }) => Object.keys(JSON.parse(params[6])).join() === 'identifier'));
+    assert.equal(JSON.stringify(auditRows).includes('valid-password'), false);
   } finally {
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;
   }
+});
+
+test('lifecycle login codes are returned only after password verification', async () => {
+  const bcrypt = require('bcrypt');
+  const { login } = require('../src/services/auth.service');
+  const password = 'correct-password';
+  const account = {
+    id: 13,
+    full_name: 'Pending Employee',
+    email: 'pending@example.com',
+    employee_id: null,
+    password_hash: await bcrypt.hash(password, 4),
+    role: 'employee',
+    is_active: true,
+    phone: null,
+    designation: null,
+    department_id: null,
+    manager_id: null,
+  };
+  const statuses = [
+    ['pending', 'ACCOUNT_PENDING'],
+    ['rejected', 'ACCOUNT_REJECTED'],
+    ['disabled', 'ACCOUNT_DISABLED'],
+  ];
+  setHandler((sql) => {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [], rowCount: 0 };
+    if (sql.startsWith('INSERT INTO audit_logs')) return { rows: [], rowCount: 1 };
+    if (sql.startsWith('SELECT')) {
+      const status = statuses.find(([value]) => value === account.status)?.[0];
+      return { rows: [{ ...account, status }], rowCount: 1 };
+    }
+    throw new Error(`Unexpected query: ${sql}`);
+  });
+
+  for (const [status, code] of statuses) {
+    account.status = status;
+    await assert.rejects(login(account.email, 'wrong-password'), (error) => {
+      assert.equal(error.status, 401);
+      assert.equal(error.message, 'Invalid email or password');
+      assert.equal(error.apiCode, undefined);
+      return true;
+    });
+    await assert.rejects(login(account.email, password), (error) => {
+      assert.equal(error.status, 403);
+      assert.equal(error.apiCode, code);
+      return true;
+    });
+  }
+  const auditRows = calls.filter(({ sql }) => sql.startsWith('INSERT INTO audit_logs'));
+  assert.equal(auditRows.length, 6);
+  assert.ok(auditRows.every(({ params }) => Object.keys(JSON.parse(params[6])).join() === 'identifier'));
+  assert.equal(JSON.stringify(auditRows).includes(password), false);
+  assert.equal(JSON.stringify(auditRows).includes(account.password_hash), false);
 });
 
 function setHandler(fn) {
@@ -102,6 +161,25 @@ test('PostgreSQL client constraint errors map to sanitized HTTP errors', () => {
     assert.equal(JSON.stringify(response.body).includes('sensitive SQL detail'), false);
     assert.equal(JSON.stringify(response.body).includes('raw database message'), false);
   }
+});
+
+test('API error codes are included in the standard error envelope', () => {
+  let response;
+  const res = {
+    headersSent: false,
+    status(status) { response = { status }; return this; },
+    json(body) { response.body = body; return this; },
+  };
+  errorHandler({ status: 403, apiCode: 'ACCOUNT_PENDING', message: 'Account is awaiting admin approval' }, {}, res, () => {});
+  assert.deepEqual(response, {
+    status: 403,
+    body: {
+      success: false,
+      data: null,
+      message: 'Account is awaiting admin approval',
+      code: 'ACCOUNT_PENDING',
+    },
+  });
 });
 
 test('health endpoint returns liveness without querying the database', () => {

@@ -5,11 +5,20 @@ const {
   getDemoAccounts,
   getMe,
   login,
+  register,
 } = require('../controllers/auth.controller');
 const authenticate = require('../middleware/authenticate');
 const asyncHandler = require('../utils/asyncHandler');
+const validate = require('../utils/validate');
 
 const router = express.Router();
+const registrationRateLimit = rateLimit({
+  windowMs: 60 * 60_000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { success: false, data: null, message: 'Too many sign-up requests; please try again later' },
+});
 const loginRateLimit = rateLimit({
   windowMs: 60_000,
   limit: 10,
@@ -17,6 +26,13 @@ const loginRateLimit = rateLimit({
   legacyHeaders: false,
   message: { success: false, data: null, message: 'Too many login attempts; please try again later' },
 });
+const registrationSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(255).transform((email) => email.toLowerCase()),
+  phone: z.string().trim().max(30).optional(),
+  password: z.string().min(10).max(72),
+  note: z.string().trim().max(300).optional(),
+}).strict();
 const loginSchema = z.object({
   identifier: z.string().trim().min(1).max(255).optional(),
   email: z.string().trim().email().max(255).optional(),
@@ -68,8 +84,53 @@ function validateLogin(req, res, next) {
  *         description: Invalid request body
  *       401:
  *         description: Invalid email or password
+ *       403:
+ *         description: Account is pending, rejected, or disabled after password verification
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 code:
+ *                   type: string
+ *                   enum: [ACCOUNT_PENDING, ACCOUNT_REJECTED, ACCOUNT_DISABLED]
  */
 router.post('/login', loginRateLimit, validateLogin, asyncHandler(login));
+
+/**
+ * @swagger
+ * /api/v1/auth/register:
+ *   post:
+ *     summary: Request an employee account
+ *     description: Creates a pending employee account for admin review. Repeated email submissions receive the same generic response.
+ *     tags: [Authentication]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name, email, password]
+ *             additionalProperties: false
+ *             properties:
+ *               name: { type: string, minLength: 2, maxLength: 100 }
+ *               email: { type: string, format: email }
+ *               phone: { type: string }
+ *               password: { type: string, minLength: 10, maxLength: 72 }
+ *               note: { type: string, maxLength: 300 }
+ *     responses:
+ *       202:
+ *         description: Generic response, whether or not the email already exists
+ *         content:
+ *           application/json:
+ *             example:
+ *               success: true
+ *               data: { message: Request received. An admin will review it. }
+ *               message: Request received. An admin will review it.
+ *       400: { description: Invalid registration body }
+ *       429: { description: Too many sign-up attempts }
+ */
+router.post('/register', registrationRateLimit, validate(registrationSchema), asyncHandler(register));
 
 /**
  * @swagger
