@@ -51,6 +51,7 @@ function validateLedgerQuery(req, res, next) {
  * /api/v1/sales-orders/{id}/payments:
  *   post:
  *     summary: Record a payment against a confirmed order
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Payments]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -66,12 +67,13 @@ function validateLedgerQuery(req, res, next) {
  *       404: { description: Sales order not found }
  *       409: { description: Payment exceeds outstanding amount, order is not confirmed, or request_id was used for a different request }
  */
-router.post('/sales-orders/:id/payments', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(createSchema), asyncHandler(controller.create));
+router.post('/sales-orders/:id/payments', authenticate, authorize('sales_officer', 'manager'), validateId, validate(createSchema), asyncHandler(controller.create));
 
 /** @swagger
  * /api/v1/customers/{id}/open-orders:
  *   get:
  *     summary: List the caller-visible confirmed orders with an outstanding balance
+ *     description: Available to sales_officer, manager, and admin. Sales officers see only orders they created.
  *     tags: [Payments]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer, minimum: 1 } }]
@@ -87,6 +89,7 @@ router.get('/customers/:id/open-orders', authenticate, authorize('sales_officer'
  * /api/v1/customers/{id}/receipts:
  *   post:
  *     summary: Record a customer receipt and allocate it oldest-first across open orders
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Payments]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer, minimum: 1 } }]
@@ -111,12 +114,13 @@ router.get('/customers/:id/open-orders', authenticate, authorize('sales_officer'
  *       404: { description: Customer not found }
  *       409: { description: Receipt exceeds open balance; data includes open_balance and requested. Also returned when request_id was used for a different request }
  */
-router.post('/customers/:id/receipts', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(receiptSchema), asyncHandler(controller.createReceipt));
+router.post('/customers/:id/receipts', authenticate, authorize('sales_officer', 'manager'), validateId, validate(receiptSchema), asyncHandler(controller.createReceipt));
 
 /** @swagger
  * /api/v1/payments:
  *   get:
  *     summary: List payments with optional customer, order, and date filters
+ *     description: Available to sales_officer, manager, and admin. Sales officers see only payments for their own orders.
  *     tags: [Payments]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: customer_id, schema: { type: integer } }, { in: query, name: order_id, schema: { type: integer } }, { in: query, name: from, schema: { type: string, format: date } }, { in: query, name: to, schema: { type: string, format: date } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]
@@ -130,6 +134,7 @@ router.get('/payments', authenticate, authorize('sales_officer', 'manager', 'adm
  * /api/v1/customers/{id}/ledger:
  *   get:
  *     summary: Get a customer's orders and payments with running balance
+ *     description: Available to sales_officer, manager, and admin. Sales officers see only their own orders.
  *     tags: [Payments]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]

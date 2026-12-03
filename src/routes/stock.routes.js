@@ -40,6 +40,7 @@ function validateAvailabilityQuery(req, res, next) {
  * /api/v1/stock:
  *   get:
  *     summary: List warehouse stock balances and low stock flags
+ *     description: Available to warehouse_officer, manager, and admin.
  *     tags: [Stock]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: warehouse_id, schema: { type: integer } }, { in: query, name: product_id, schema: { type: integer } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]
@@ -53,6 +54,7 @@ router.get('/', authenticate, authorize('warehouse_officer', 'manager', 'admin')
  * /api/v1/stock/movements:
  *   get:
  *     summary: List stock ledger movements, newest first
+ *     description: Available to warehouse_officer, manager, and admin.
  *     tags: [Stock]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: warehouse_id, schema: { type: integer } }, { in: query, name: product_id, schema: { type: integer } }, { in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }]
@@ -66,6 +68,7 @@ router.get('/movements', authenticate, authorize('warehouse_officer', 'manager',
  * /api/v1/stock/availability:
  *   get:
  *     summary: List active products and their available stock by active warehouse
+ *     description: Available to sales_officer, warehouse_officer, manager, and admin.
  *     tags: [Stock]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -86,6 +89,7 @@ router.get('/availability', authenticate, authorize('sales_officer', 'warehouse_
  * /api/v1/stock/in:
  *   post:
  *     summary: Receive stock into a warehouse
+ *     description: Available only to warehouse_officer.
  *     tags: [Stock]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -99,12 +103,13 @@ router.get('/availability', authenticate, authorize('sales_officer', 'warehouse_
  *       403: { description: Forbidden }
  *       409: { description: Inactive product or warehouse }
  */
-router.post('/in', authenticate, authorize('warehouse_officer', 'admin'), validate(stockInSchema), asyncHandler(controller.stockIn));
+router.post('/in', authenticate, authorize('warehouse_officer'), validate(stockInSchema), asyncHandler(controller.stockIn));
 
 /** @swagger
  * /api/v1/stock/adjustments:
  *   post:
  *     summary: Adjust a warehouse stock balance with a reason and audit record
+ *     description: Available only to warehouse_officer.
  *     tags: [Stock]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -120,6 +125,6 @@ router.post('/in', authenticate, authorize('warehouse_officer', 'admin'), valida
  *       404: { description: Product or warehouse not found }
  *       409: { description: Inactive product or warehouse, or adjustment would make stock negative }
  */
-router.post('/adjustments', authenticate, authorize('warehouse_officer', 'admin'), validate(adjustmentSchema), asyncHandler(controller.adjustment));
+router.post('/adjustments', authenticate, authorize('warehouse_officer'), validate(adjustmentSchema), asyncHandler(controller.adjustment));
 
 module.exports = router;

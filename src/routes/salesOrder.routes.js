@@ -56,6 +56,7 @@ function validateOrderQuery(req, res, next) {
  * /api/v1/sales-orders:
  *   post:
  *     summary: Create a draft sales order using current product prices
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -68,12 +69,13 @@ function validateOrderQuery(req, res, next) {
  *       400: { description: Invalid order }
  *       403: { description: Forbidden }
  */
-router.post('/', authenticate, authorize('sales_officer', 'manager', 'admin'), validate(createSchema), asyncHandler(controller.create));
+router.post('/', authenticate, authorize('sales_officer', 'manager'), validate(createSchema), asyncHandler(controller.create));
 
 /** @swagger
  * /api/v1/sales-orders:
  *   get:
  *     summary: List sales orders
+ *     description: Available to sales_officer, manager, and admin. Sales officers see only their own orders.
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: status, schema: { type: string, enum: [draft, confirmed, cancelled] } }, { in: query, name: customer_id, schema: { type: integer } }, { in: query, name: mine, schema: { type: boolean } }, { in: query, name: search, description: Matches order number or customer name (case-insensitive substring)., schema: { type: string } }, { in: query, name: payment, description: Filter confirmed orders by outstanding balance., schema: { type: string, enum: [unpaid, paid, all], default: all } }]
@@ -87,6 +89,7 @@ router.get('/', authenticate, authorize('sales_officer', 'manager', 'admin'), va
  * /api/v1/sales-orders/{id}:
  *   get:
  *     summary: Get order items and payment totals
+ *     description: Available to sales_officer, manager, and admin. Sales officers can view only their own orders.
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -101,6 +104,7 @@ router.get('/:id', authenticate, authorize('sales_officer', 'manager', 'admin'),
  * /api/v1/sales-orders/{id}/confirm:
  *   post:
  *     summary: Confirm an order and deduct stock
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -115,12 +119,13 @@ router.get('/:id', authenticate, authorize('sales_officer', 'manager', 'admin'),
  *       404: { description: Sales order not found }
  *       409: { description: Insufficient stock, credit limit, initial payment exceeds order total, or non-draft order }
  */
-router.post('/:id/confirm', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(confirmSchema), asyncHandler(controller.confirm));
+router.post('/:id/confirm', authenticate, authorize('sales_officer', 'manager'), validateId, validate(confirmSchema), asyncHandler(controller.confirm));
 
 /** @swagger
  * /api/v1/sales-orders/{id}/cancel:
  *   post:
  *     summary: Cancel a draft or unpaid confirmed order
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Sales Orders]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -130,6 +135,6 @@ router.post('/:id/confirm', authenticate, authorize('sales_officer', 'manager', 
  *       404: { description: Sales order not found }
  *       409: { description: Order cannot be cancelled }
  */
-router.post('/:id/cancel', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, asyncHandler(controller.cancel));
+router.post('/:id/cancel', authenticate, authorize('sales_officer', 'manager'), validateId, asyncHandler(controller.cancel));
 
 module.exports = router;

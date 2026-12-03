@@ -51,6 +51,7 @@ function validateCustomerQuery(req, res, next) {
  * /api/v1/customers:
  *   get:
  *     summary: List customers with optional name or phone search, dues filtering, and sorting
+ *     description: Available to sales_officer, manager, and admin.
  *     tags: [Customers]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -70,6 +71,7 @@ router.get('/customers', authenticate, authorize('sales_officer', 'manager', 'ad
  * /api/v1/customers:
  *   post:
  *     summary: Create a customer
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Customers]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -82,12 +84,13 @@ router.get('/customers', authenticate, authorize('sales_officer', 'manager', 'ad
  *       400: { description: Invalid customer }
  *       403: { description: Forbidden }
  */
-router.post('/customers', authenticate, authorize('sales_officer', 'manager', 'admin'), validate(customerSchema), asyncHandler(controller.createCustomer));
+router.post('/customers', authenticate, authorize('sales_officer', 'manager'), validate(customerSchema), asyncHandler(controller.createCustomer));
 
 /** @swagger
  * /api/v1/customers/{id}:
  *   get:
  *     summary: Get customer totals and details
+ *     description: Available to sales_officer, manager, and admin.
  *     tags: [Customers]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -102,6 +105,7 @@ router.get('/customers/:id', authenticate, authorize('sales_officer', 'manager',
  * /api/v1/customers/{id}:
  *   patch:
  *     summary: Update customer details or credit limit
+ *     description: Available to sales_officer and manager. Admins have read-only sales access.
  *     tags: [Customers]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -116,12 +120,13 @@ router.get('/customers/:id', authenticate, authorize('sales_officer', 'manager',
  *       403: { description: Forbidden }
  *       404: { description: Customer not found }
  */
-router.patch('/customers/:id', authenticate, authorize('sales_officer', 'manager', 'admin'), validateId, validate(customerUpdateSchema), asyncHandler(controller.updateCustomer));
+router.patch('/customers/:id', authenticate, authorize('sales_officer', 'manager'), validateId, validate(customerUpdateSchema), asyncHandler(controller.updateCustomer));
 
 /** @swagger
  * /api/v1/products:
  *   get:
  *     summary: List products with optional name or SKU search
+ *     description: Available to sales_officer, warehouse_officer, manager, and admin.
  *     tags: [Products]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: search, description: Case-insensitive match against product name or SKU, schema: { type: string } }]
@@ -135,6 +140,7 @@ router.get('/products', authenticate, authorize('sales_officer', 'warehouse_offi
  * /api/v1/products:
  *   post:
  *     summary: Create a product
+ *     description: Available to admin and warehouse_officer.
  *     tags: [Products]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
@@ -154,6 +160,7 @@ router.post('/products', authenticate, authorize('admin', 'warehouse_officer'), 
  * /api/v1/products/{id}:
  *   patch:
  *     summary: Update a product
+ *     description: Available to admin and warehouse_officer.
  *     tags: [Products]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: integer } }]
@@ -175,6 +182,7 @@ router.patch('/products/:id', authenticate, authorize('admin', 'warehouse_office
  * /api/v1/warehouses:
  *   get:
  *     summary: List warehouses
+ *     description: Available to any authenticated user.
  *     tags: [Warehouses]
  *     security: [{ bearerAuth: [] }]
  *     parameters: [{ in: query, name: page, schema: { type: integer, default: 1 } }, { in: query, name: limit, schema: { type: integer, default: 20, maximum: 100 } }, { in: query, name: search, schema: { type: string } }]
@@ -187,6 +195,7 @@ router.get('/warehouses', authenticate, validateNameQuery, asyncHandler(controll
  * /api/v1/warehouses:
  *   post:
  *     summary: Create a warehouse
+ *     description: Available to admin.
  *     tags: [Warehouses]
  *     security: [{ bearerAuth: [] }]
  *     requestBody:
