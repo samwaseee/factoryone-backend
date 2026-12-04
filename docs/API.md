@@ -146,6 +146,13 @@ Warehouse officer response shape:
 
 Every endpoint in this section requires an authenticated `admin` token. User responses never include password hashes. Pending and rejected users may have a `null` employee ID; approval assigns the ID using the existing employee-ID sequence.
 
+### `GET /admin/overview`
+
+- **Success:** `200`; errors: `401`, `403`.
+- Returns `generated_at` (ISO timestamp), user status totals and active users by role, plus up to three newest pending sign-ups. Pending signup notes are truncated to 120 characters.
+- `activity_today` counts successful/failed logins and registrations from audit logs, orders by `created_at`, payments by `received_at`, and stock movements by `created_at` using Asia/Dhaka day boundaries. `failed_logins_24h` is a separate rolling 24-hour count.
+- `recent_audit` contains up to eight entries, newest first. Authentication audit entries have null actor/entity identifiers and null summaries. User-action summaries include only role, employee ID, or reason; other actions have a null summary.
+
 ### `GET /admin/users`
 
 - **Query:** Optional `status` (`pending`, `active`, `rejected`, `disabled`), `role`, `search` (name, email, employee ID, or phone), `page`, and `limit` (clamped to 100).

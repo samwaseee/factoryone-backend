@@ -67,6 +67,20 @@ router.use(authenticate, authorize('admin'));
 
 /**
  * @swagger
+ * /api/v1/admin/overview:
+ *   get:
+ *     summary: Get the admin dashboard overview
+ *     tags: [Admin Users]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: User totals, today's activity, and safe recent audit summaries }
+ *       401: { description: Authentication required }
+ *       403: { description: Admin role required }
+ */
+router.get('/overview', asyncHandler(controller.overview));
+
+/**
+ * @swagger
  * /api/v1/admin/users:
  *   get:
  *     summary: List users for admin management

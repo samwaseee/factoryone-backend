@@ -27,6 +27,28 @@ const authenticate = require('../src/middleware/authenticate');
 const healthController = require('../src/controllers/health.controller');
 const { paginationSchema, parsePagination } = require('../src/utils/pagination');
 
+test('admin overview audit summaries expose only approved user metadata and redact auth details', () => {
+  const { formatAuditSummary } = require('../src/services/adminUsers.service');
+  assert.equal(
+    formatAuditSummary('user.update_role', {
+      role: 'manager',
+      employee_id: 'EMP-0012',
+      reason: 'Approved by HR',
+      identifier: 'private@example.test',
+      password: 'never expose',
+    }),
+    'role: manager; employee_id: EMP-0012; reason: Approved by HR',
+  );
+  assert.equal(
+    formatAuditSummary('user.register', { email: 'private@example.test', password: 'never expose' }),
+    null,
+  );
+  assert.equal(
+    formatAuditSummary('auth.login_failed', { identifier: 'private@example.test' }),
+    null,
+  );
+});
+
 test('login accepts employee IDs and email identifiers while preserving identical failures', async () => {
   const bcrypt = require('bcrypt');
   const { login } = require('../src/services/auth.service');
