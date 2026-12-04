@@ -9,8 +9,135 @@ const userStatuses = ['pending', 'active', 'rejected', 'disabled'];
 const userColumns = `id, employee_id, full_name AS name, email, phone, role, status,
   signup_note, manager_id, rejection_reason, created_at, approved_at`;
 
+function formatAuditSummary(action, metadata) {
+  if (!action.startsWith('user.') || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return null;
+  }
+
+  const allowedFields = [
+    ['role', 50],
+    ['employee_id', 32],
+    ['reason', 300],
+  ];
+  const entries = allowedFields
+    .filter(([key]) => typeof metadata[key] === 'string')
+    .map(([key, maxLength]) => `${key}: ${metadata[key].slice(0, maxLength)}`);
+  return entries.length ? entries.join('; ') : null;
+}
+
 function httpError(message, status) {
   return new ApiError(message, status);
+}
+
+async function overview(asOf = new Date()) {
+  const [userResult, activityResult, failedLoginsResult, auditResult] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE status = 'active')::int AS active,
+         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+         COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected,
+         COUNT(*) FILTER (WHERE status = 'disabled')::int AS disabled,
+         COALESCE((
+           SELECT json_object_agg(role, role_count)
+           FROM (
+             SELECT role, COUNT(*)::int AS role_count
+             FROM users
+             WHERE status = 'active'
+             GROUP BY role
+           ) active_roles
+         ), '{}'::json) AS active_by_role,
+         COALESCE((
+           SELECT json_agg(row_to_json(pending_users))
+           FROM (
+             SELECT id, full_name AS name, created_at, LEFT(signup_note, 120) AS signup_note
+             FROM users
+             WHERE status = 'pending'
+             ORDER BY created_at DESC, id DESC
+             LIMIT 3
+           ) pending_users
+         ), '[]'::json) AS pending_preview
+       FROM users`,
+    ),
+    pool.query(
+      `WITH bounds AS (
+         SELECT date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Dhaka')
+                  AT TIME ZONE 'Asia/Dhaka' AS day_start
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM audit_logs l
+          WHERE l.action = 'auth.login' AND l.created_at >= b.day_start
+            AND l.created_at < b.day_start + INTERVAL '1 day') AS logins,
+         (SELECT COUNT(*)::int FROM audit_logs l
+          WHERE l.action = 'auth.login_failed' AND l.created_at >= b.day_start
+            AND l.created_at < b.day_start + INTERVAL '1 day') AS failed_logins,
+         (SELECT COUNT(*)::int FROM audit_logs l
+          WHERE l.action = 'user.register' AND l.created_at >= b.day_start
+            AND l.created_at < b.day_start + INTERVAL '1 day') AS signups,
+         (SELECT COUNT(*)::int FROM sales_orders o
+          WHERE o.created_at >= b.day_start AND o.created_at < b.day_start + INTERVAL '1 day') AS orders_created,
+         (SELECT COUNT(*)::int FROM payments p
+          WHERE p.received_at >= b.day_start AND p.received_at < b.day_start + INTERVAL '1 day') AS payments_recorded,
+         (SELECT COUNT(*)::int FROM stock_movements sm
+          WHERE sm.created_at >= b.day_start AND sm.created_at < b.day_start + INTERVAL '1 day') AS stock_movements
+       FROM bounds b`,
+      [asOf],
+    ),
+    pool.query(
+      `SELECT COUNT(*)::int AS count
+       FROM audit_logs
+       WHERE action = 'auth.login_failed'
+         AND created_at >= $1::timestamptz - INTERVAL '24 hours'
+         AND created_at <= $1::timestamptz`,
+      [asOf],
+    ),
+    pool.query(
+      `SELECT l.id, l.action, u.full_name AS actor_name,
+              u.employee_id AS actor_employee_id, l.entity_type,
+              l.entity_id::text AS entity_id,
+              CASE WHEN l.action LIKE 'user.%' THEN l.metadata ELSE NULL END AS metadata,
+              l.created_at
+       FROM audit_logs l
+       LEFT JOIN users u ON u.id = l.actor_id
+       ORDER BY l.created_at DESC, l.id DESC
+       LIMIT 8`,
+    ),
+  ]);
+
+  const users = userResult.rows[0];
+  const activity = activityResult.rows[0];
+  return {
+    generated_at: asOf.toISOString(),
+    users: {
+      active: users.active,
+      pending: users.pending,
+      rejected: users.rejected,
+      disabled: users.disabled,
+      active_by_role: users.active_by_role,
+    },
+    pending_preview: users.pending_preview,
+    activity_today: {
+      logins: activity.logins,
+      failed_logins: activity.failed_logins,
+      signups: activity.signups,
+      orders_created: activity.orders_created,
+      payments_recorded: activity.payments_recorded,
+      stock_movements: activity.stock_movements,
+    },
+    failed_logins_24h: failedLoginsResult.rows[0].count,
+    recent_audit: auditResult.rows.map((row) => {
+      const isAuthAction = row.action.startsWith('auth.');
+      return {
+        id: row.id,
+        action: row.action,
+        actor_name: isAuthAction ? null : row.actor_name,
+        actor_employee_id: isAuthAction ? null : row.actor_employee_id,
+        entity_type: row.entity_type,
+        entity_id: isAuthAction ? null : row.entity_id,
+        created_at: row.created_at,
+        summary: isAuthAction ? null : formatAuditSummary(row.action, row.metadata),
+      };
+    }),
+  };
 }
 
 async function listUsers({ status, role, search, page, limit }) {
@@ -206,6 +333,8 @@ async function listAuditLogs({ action, actorId, from, to, page, limit }) {
 }
 
 module.exports = {
+  overview,
+  formatAuditSummary,
   listUsers,
   getUser,
   approveUser,

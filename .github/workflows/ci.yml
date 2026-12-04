@@ -21,6 +21,7 @@ jobs:
       DATABASE_URL_TEST: postgres://postgres@localhost:5432/factoryone_test
       DATABASE_URL: postgres://postgres@localhost:5432/postgres
       ENABLE_DEMO_ACCOUNTS: 'true'
+      LOGIN_RATE_LIMIT_MAX: '100'
     steps:
       - uses: actions/checkout@v6
       - name: Generate a throwaway JWT secret

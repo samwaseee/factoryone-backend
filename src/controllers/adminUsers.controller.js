@@ -1,5 +1,10 @@
 const adminUsersService = require('../services/adminUsers.service');
 
+async function overview(req, res) {
+  const data = await adminUsersService.overview();
+  res.status(200).json({ success: true, data, message: 'Admin overview retrieved successfully' });
+}
+
 async function listUsers(req, res) {
   const data = await adminUsersService.listUsers(req.userFilters);
   res.status(200).json({ success: true, data, message: 'Users retrieved successfully' });
@@ -30,4 +35,4 @@ async function listAuditLogs(req, res) {
   res.status(200).json({ success: true, data, message: 'Audit logs retrieved successfully' });
 }
 
-module.exports = { listUsers, getUser, approveUser, rejectUser, updateUser, listAuditLogs };
+module.exports = { overview, listUsers, getUser, approveUser, rejectUser, updateUser, listAuditLogs };

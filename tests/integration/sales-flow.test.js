@@ -115,6 +115,7 @@ function closeServer(server) {
 test('sales flow integration', { skip: skipReason }, async (t) => {
   // Set the test-only URL before loading the app or pool modules.
   process.env.DATABASE_URL = testDatabaseUrl;
+  process.env.LOGIN_RATE_LIMIT_MAX = '100';
   process.env.ENABLE_DEMO_ACCOUNTS = 'true';
   process.env.ENABLE_API_DOCS = 'true';
   const emptyEnvPath = path.join(os.tmpdir(), `factoryone-test-${randomUUID()}.env`);
@@ -526,6 +527,7 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
       }
     }
     const adminRoutes = [
+      'GET /api/v1/admin/overview',
       'GET /api/v1/admin/users',
       'GET /api/v1/admin/users/{id}',
       'POST /api/v1/admin/users/{id}/approve',
@@ -663,6 +665,175 @@ test('sales flow integration', { skip: skipReason }, async (t) => {
 
     const forbidden = await request('/stock/availability', { token: tokens.employee });
     assert.equal(forbidden.status, 403);
+  });
+
+  await t.test('admin overview returns safe activity totals and is restricted to admins', async () => {
+    const tag = randomUUID();
+    await pool.query(
+      `INSERT INTO users (full_name, email, password_hash, role, status)
+       VALUES ($1, $2, $3, 'transporter', 'active')`,
+      [`Overview Transporter ${tag}`, `overview-transporter-${tag}@factoryone.com`,
+        require('bcrypt').hashSync(integrationPassword, 10)],
+    );
+    const transporterToken = await login(`overview-transporter-${tag}@factoryone.com`, 'transporter');
+    const otherRoleTokens = [
+      tokens.sales,
+      tokens.warehouse,
+      tokens.manager,
+      tokens.employee,
+      tokens.hrOfficer,
+      transporterToken,
+    ];
+    const forbiddenResponses = await Promise.all(
+      otherRoleTokens.map((token) => request('/admin/overview', { token })),
+    );
+    assert.ok(forbiddenResponses.every((response) => response.status === 403));
+    const unauthenticated = await request('/admin/overview');
+    assert.equal(unauthenticated.status, 401);
+
+    const before = await request('/admin/overview', { token: tokens.admin });
+    assert.equal(before.status, 200, JSON.stringify(before.payload));
+    assert.equal(before.payload.success, true);
+    assert.match(before.data.generated_at, /^\d{4}-\d\d-\d\dT.*Z$/);
+    assert.deepEqual(Object.keys(before.data).sort(), [
+      'activity_today', 'failed_logins_24h', 'generated_at', 'pending_preview', 'recent_audit', 'users',
+    ]);
+    assert.deepEqual(Object.keys(before.data.users).sort(), [
+      'active', 'active_by_role', 'disabled', 'pending', 'rejected',
+    ]);
+    assert.deepEqual(Object.keys(before.data.activity_today).sort(), [
+      'failed_logins', 'logins', 'orders_created', 'payments_recorded', 'signups', 'stock_movements',
+    ]);
+    assert.ok(Array.isArray(before.data.pending_preview));
+    assert.ok(Array.isArray(before.data.recent_audit));
+    if (before.data.pending_preview.length) {
+      assert.deepEqual(Object.keys(before.data.pending_preview[0]).sort(), [
+        'created_at', 'id', 'name', 'signup_note',
+      ]);
+    }
+    if (before.data.recent_audit.length) {
+      assert.deepEqual(Object.keys(before.data.recent_audit[0]).sort(), [
+        'action', 'actor_employee_id', 'actor_name', 'created_at', 'entity_id',
+        'entity_type', 'id', 'summary',
+      ]);
+    }
+
+    const pendingNote = 'overview pending signup '.repeat(8);
+    const pendingUsers = await pool.query(
+      `INSERT INTO users (full_name, email, password_hash, role, status, signup_note)
+       VALUES
+         ($1, $2, 'unused-test-hash', 'employee', 'pending', $3),
+         ($4, $5, 'unused-test-hash', 'employee', 'pending', $6)
+       RETURNING id, full_name`,
+      [
+        `Overview Pending Older ${tag}`, `overview-pending-older-${tag}@factoryone.com`, 'older note',
+        `Overview Pending Newer ${tag}`, `overview-pending-newer-${tag}@factoryone.com`, pendingNote,
+      ],
+    );
+    const adminId = (await pool.query(
+      "SELECT id FROM users WHERE email = 'admin@factoryone.com'",
+    )).rows[0].id;
+    const customer = await pool.query(
+      `INSERT INTO customers (name, created_by)
+       VALUES ($1, $2) RETURNING id`,
+      [`Overview Customer ${tag}`, adminId],
+    );
+    const warehouseId = (await pool.query('SELECT id FROM warehouses ORDER BY id LIMIT 1')).rows[0].id;
+    const productId = (await pool.query('SELECT id FROM products ORDER BY id LIMIT 1')).rows[0].id;
+    const order = await pool.query(
+      `INSERT INTO sales_orders (customer_id, warehouse_id, status, total_amount, created_by)
+       VALUES ($1, $2, 'draft', 10, $3) RETURNING id`,
+      [customer.rows[0].id, warehouseId, adminId],
+    );
+    await pool.query(
+      `INSERT INTO payments (order_id, customer_id, amount, method, received_by)
+       VALUES ($1, $2, 1, 'cash', $3)`,
+      [order.rows[0].id, customer.rows[0].id, adminId],
+    );
+    await pool.query(
+      `INSERT INTO stock_movements
+         (warehouse_id, product_id, movement_type, quantity_change, balance_after, created_by)
+       VALUES ($1, $2, 'stock_in', 1, 1, $3)`,
+      [warehouseId, productId, adminId],
+    );
+    await pool.query(
+      `INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, metadata, created_at)
+       SELECT $1, 'user', i::int, 'user.update_role',
+              jsonb_build_object(
+                'role', 'manager',
+                'employee_id', 'EMP-OVERVIEW',
+                'password', 'must-not-appear',
+                'identifier', 'also-must-not-appear'
+              ),
+              NOW() - INTERVAL '1 minute' + i * INTERVAL '1 second'
+       FROM generate_series(1, 10) AS series(i)`,
+      [adminId],
+    );
+
+    const failedLoginIdentifier = `overview-failed-${tag}@example.test`;
+    const failedLogin = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier: failedLoginIdentifier, password: integrationPassword },
+      headers: { 'x-forwarded-for': '203.0.113.77' },
+    });
+    assert.equal(failedLogin.status, 401);
+
+    const after = await request('/admin/overview', { token: tokens.admin });
+    assert.equal(after.status, 200, JSON.stringify(after.payload));
+    assert.equal(after.data.users.active, before.data.users.active);
+    assert.equal(after.data.users.pending, before.data.users.pending + 2);
+    assert.equal(after.data.users.rejected, before.data.users.rejected);
+    assert.equal(after.data.users.disabled, before.data.users.disabled);
+    assert.deepEqual(after.data.users.active_by_role, before.data.users.active_by_role);
+    assert.equal(after.data.pending_preview.length, Math.min(3, before.data.users.pending + 2));
+    assert.equal(after.data.pending_preview[0].id, pendingUsers.rows[1].id);
+    assert.equal(after.data.pending_preview[0].name, pendingUsers.rows[1].full_name);
+    assert.equal(after.data.pending_preview[0].signup_note.length, 120);
+    assert.equal(after.data.activity_today.logins, before.data.activity_today.logins);
+    assert.equal(after.data.activity_today.failed_logins, before.data.activity_today.failed_logins + 1);
+    assert.equal(after.data.activity_today.signups, before.data.activity_today.signups);
+    assert.equal(after.data.activity_today.orders_created, before.data.activity_today.orders_created + 1);
+    assert.equal(after.data.activity_today.payments_recorded, before.data.activity_today.payments_recorded + 1);
+    assert.equal(after.data.activity_today.stock_movements, before.data.activity_today.stock_movements + 1);
+    assert.equal(after.data.failed_logins_24h, before.data.failed_logins_24h + 1);
+
+    assert.equal(after.data.recent_audit.length, 8);
+    assert.deepEqual(
+      after.data.recent_audit.map(({ id }) => id),
+      [...after.data.recent_audit]
+        .sort((left, right) => (
+          Date.parse(right.created_at) - Date.parse(left.created_at)
+          || Number(right.id) - Number(left.id)
+        ))
+        .map(({ id }) => id),
+    );
+    const authEntry = after.data.recent_audit.find(({ action }) => action === 'auth.login_failed');
+    assert.ok(authEntry);
+    const failedLoginAudit = await pool.query(
+      `SELECT id FROM audit_logs
+       WHERE action = 'auth.login_failed' AND metadata->>'identifier' = $1
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [failedLoginIdentifier],
+    );
+    assert.equal(authEntry.id, failedLoginAudit.rows[0].id);
+    assert.equal(authEntry.summary, null);
+    assert.equal(authEntry.actor_name, null);
+    assert.equal(authEntry.actor_employee_id, null);
+    assert.equal(authEntry.entity_id, null);
+    assert.equal(JSON.stringify(after.payload).includes(failedLoginIdentifier), false);
+    assert.equal(JSON.stringify(after.payload).includes('must-not-appear'), false);
+    for (const entry of after.data.recent_audit.filter(({ action }) => action.startsWith('auth.'))) {
+      assert.equal(entry.summary, null);
+      assert.equal(entry.actor_name, null);
+      assert.equal(entry.actor_employee_id, null);
+      assert.equal(entry.entity_id, null);
+    }
+    for (const entry of after.data.recent_audit.filter(({ action }) => action.startsWith('user.'))) {
+      if (entry.summary !== null) {
+        assert.match(entry.summary, /^(role|employee_id|reason):/);
+        assert.equal(entry.summary.includes('must-not-appear'), false);
+      }
+    }
   });
 
   await t.test('dashboard summary is role-scoped and uses Dhaka day boundaries', async () => {

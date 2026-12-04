@@ -27,6 +27,28 @@ const authenticate = require('../src/middleware/authenticate');
 const healthController = require('../src/controllers/health.controller');
 const { paginationSchema, parsePagination } = require('../src/utils/pagination');
 
+test('admin overview audit summaries expose only approved user metadata and redact auth details', () => {
+  const { formatAuditSummary } = require('../src/services/adminUsers.service');
+  assert.equal(
+    formatAuditSummary('user.update_role', {
+      role: 'manager',
+      employee_id: 'EMP-0012',
+      reason: 'Approved by HR',
+      identifier: 'private@example.test',
+      password: 'never expose',
+    }),
+    'role: manager; employee_id: EMP-0012; reason: Approved by HR',
+  );
+  assert.equal(
+    formatAuditSummary('user.register', { email: 'private@example.test', password: 'never expose' }),
+    null,
+  );
+  assert.equal(
+    formatAuditSummary('auth.login_failed', { identifier: 'private@example.test' }),
+    null,
+  );
+});
+
 test('login accepts employee IDs and email identifiers while preserving identical failures', async () => {
   const bcrypt = require('bcrypt');
   const { login } = require('../src/services/auth.service');
@@ -217,6 +239,51 @@ test('API documentation routes are disabled unless explicitly enabled', async (t
   const base = `http://127.0.0.1:${server.address().port}`;
   assert.equal((await fetch(`${base}/api-docs`)).status, 404);
   assert.equal((await fetch(`${base}/api-docs.json`)).status, 404);
+});
+
+test('login route enforces its configured rate limit', async () => {
+  const authRoutesPath = require.resolve('../src/routes/auth.routes');
+  const previousAuthRoutes = require.cache[authRoutesPath];
+  const previousLimit = process.env.LOGIN_RATE_LIMIT_MAX;
+  process.env.LOGIN_RATE_LIMIT_MAX = '2';
+  delete require.cache[authRoutesPath];
+
+  let server;
+  try {
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use(require('../src/routes/auth.routes'));
+    app.use(errorHandler);
+    server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.once('listening', resolve);
+    });
+
+    const base = `http://127.0.0.1:${server.address().port}/login`;
+    const statuses = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await fetch(base, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [400, 400, 429]);
+  } finally {
+    if (server?.listening) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeIdleConnections?.();
+      });
+    }
+    if (previousLimit === undefined) delete process.env.LOGIN_RATE_LIMIT_MAX;
+    else process.env.LOGIN_RATE_LIMIT_MAX = previousLimit;
+    delete require.cache[authRoutesPath];
+    if (previousAuthRoutes) require.cache[authRoutesPath] = previousAuthRoutes;
+  }
 });
 
 test('authentication rejects non-HS256 and unsigned JWTs with 401', async () => {
