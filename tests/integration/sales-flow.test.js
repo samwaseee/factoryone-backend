@@ -115,6 +115,7 @@ function closeServer(server) {
 test('sales flow integration', { skip: skipReason }, async (t) => {
   // Set the test-only URL before loading the app or pool modules.
   process.env.DATABASE_URL = testDatabaseUrl;
+  process.env.LOGIN_RATE_LIMIT_MAX = '100';
   process.env.ENABLE_DEMO_ACCOUNTS = 'true';
   process.env.ENABLE_API_DOCS = 'true';
   const emptyEnvPath = path.join(os.tmpdir(), `factoryone-test-${randomUUID()}.env`);

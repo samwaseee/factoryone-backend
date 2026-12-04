@@ -19,9 +19,13 @@ const registrationRateLimit = rateLimit({
   legacyHeaders: false,
   message: { success: false, data: null, message: 'Too many sign-up requests; please try again later' },
 });
+const configuredLoginRateLimitMax = Number(process.env.LOGIN_RATE_LIMIT_MAX);
+const loginRateLimitMax = Number.isSafeInteger(configuredLoginRateLimitMax) && configuredLoginRateLimitMax > 0
+  ? configuredLoginRateLimitMax
+  : 10;
 const loginRateLimit = rateLimit({
   windowMs: 60_000,
-  limit: 10,
+  limit: loginRateLimitMax,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: { success: false, data: null, message: 'Too many login attempts; please try again later' },

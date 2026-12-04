@@ -241,6 +241,51 @@ test('API documentation routes are disabled unless explicitly enabled', async (t
   assert.equal((await fetch(`${base}/api-docs.json`)).status, 404);
 });
 
+test('login route enforces its configured rate limit', async () => {
+  const authRoutesPath = require.resolve('../src/routes/auth.routes');
+  const previousAuthRoutes = require.cache[authRoutesPath];
+  const previousLimit = process.env.LOGIN_RATE_LIMIT_MAX;
+  process.env.LOGIN_RATE_LIMIT_MAX = '2';
+  delete require.cache[authRoutesPath];
+
+  let server;
+  try {
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use(require('../src/routes/auth.routes'));
+    app.use(errorHandler);
+    server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.once('listening', resolve);
+    });
+
+    const base = `http://127.0.0.1:${server.address().port}/login`;
+    const statuses = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await fetch(base, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [400, 400, 429]);
+  } finally {
+    if (server?.listening) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeIdleConnections?.();
+      });
+    }
+    if (previousLimit === undefined) delete process.env.LOGIN_RATE_LIMIT_MAX;
+    else process.env.LOGIN_RATE_LIMIT_MAX = previousLimit;
+    delete require.cache[authRoutesPath];
+    if (previousAuthRoutes) require.cache[authRoutesPath] = previousAuthRoutes;
+  }
+});
+
 test('authentication rejects non-HS256 and unsigned JWTs with 401', async () => {
   const originalSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = 'unit-test-jwt-secret';
